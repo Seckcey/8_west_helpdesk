@@ -19,9 +19,17 @@ $owner = $cases['owner'][0];
 $viewer = $cases['viewer'][0];
 $_GET = $_POST = ['role'=>'client_owner'];
 $_SERVER['REQUEST_URI'] = '/portal/guide.php?role=client_owner';
+foreach (['employee', 'owner', 'admin'] as $role) {
+    $context = $cases[$role][0];
+    check((portal_guide_search($context, 'open a support request', 1)[0]['id'] ?? null) === 'sh-find-request',
+        "$role still finds the Safeharbor request guide first");
+    check(portal_guide_search($context, 'how do I', 1) !== [], "$role can search using only stop words");
+    check(portal_guide_search($context, 'how do I change my password', 5) === portal_guide_search($context, 'change password', 5),
+        "$role gets the same password guides with or without common question words");
+}
 check(array_column(portal_guide_search($employee, 'sign in', 5), 'id') === [
-    'co-connect', 'co-sign-out', 'sh-sign-in', 'sh-request-status', 'sh-privacy',
-], 'employee sign-in search includes the Safeharbor sign-in guide and fills all five places with page guides before any ID guide');
+    'co-sign-out', 'id-passkey-use', 'id-signed-in-browsers', 'sh-sign-in', 'id-sign-in',
+], 'employee sign-in ranks across apps and puts page guides first on equal scores');
 check((portal_guide_search($employee, 'sign in to Safeharbor')[0]['id'] ?? null) === 'sh-sign-in',
     'naming Safeharbor ranks its sign-in article first');
 foreach (['give access', 'give access computer'] as $query) {
@@ -40,12 +48,12 @@ check($employeeHelp['sh-sign-in']['href'] === '/portal/guide.php#sign-in'
     'the same anchor in two apps has distinct IDs and destinations');
 check(portal_guide_search($employee, '') === [] && portal_guide_search($employee, 'a') === [], 'empty and one-letter queries return nothing');
 check(count(portal_guide_search($owner, 'request computer support follow', 5)) === 5, 'portal search honors a five-result limit');
-$pageHits = portal_guide_search($employee, 'request sign passkey', 5);
-check(count($pageHits) === 5 && array_diff(array_column($pageHits, 'id'), array_column(portal_guide_articles($employee), 'catalog_id')) === [],
-    'five page matches fill the limit even when 8 West ID articles also match');
-check(array_column(portal_guide_search($employee, 'password reset', 6), 'id') === [
-    'sh-requests', 'sh-reply', 'sh-westy-chat', 'co-chat', 'id-reset-password', 'id-sign-in',
-], 'ranked 8 West ID matches fill the remaining places after the four page matches');
+$mixedIds = array_column(portal_guide_search($employee, 'request sign passkey', 5), 'id');
+check(count($mixedIds) === 5 && $mixedIds[0] === 'id-passkey-use' && in_array('sh-find-request', $mixedIds, true),
+    'a stronger ID match leads a full result set that includes the Safeharbor request guide');
+$resetIds = array_column(portal_guide_search($employee, 'password reset', 6), 'id');
+check(count($resetIds) === 6 && $resetIds[0] === 'id-reset-password' && in_array('sh-requests', $resetIds, true),
+    'a reset search gives the best match the first place and still includes a matching desk guide');
 $longQuery = str_repeat('request ', 40);
 check(portal_guide_search($employee, $longQuery) === portal_guide_search($employee, mb_substr($longQuery, 0, 100, 'UTF-8')),
     'portal search caps the query at 100 characters');
@@ -114,6 +122,9 @@ check(help_catalog_search([doc('email', 'Email'), doc('print', keywords:['printe
     'any query word can match and repeating a query token adds no weight');
 check(help_catalog_search([doc('one', 'printer'), doc('two', 'printing presses')], 'print press', 10) === ['two','one'],
     'two different query tokens can each score in one field');
+$questions = [doc('common', 'How'), doc('printer', body:'printer')];
+check(help_catalog_search($questions, 'HOW do I print', 2) === ['printer'], 'common question words alone cannot admit a match to a mixed query');
+check(help_catalog_search($questions, 'how do I', 2) === ['common'], 'a stop-word-only query still matches the original field words');
 
 $words = [doc('accent', 'ÉCOLE'), doc('number', '42'), doc('last', 'ii'), doc('eighth', 'hh')];
 check(help_catalog_search($words, 'éc—42;é', 10) === ['accent','number'], 'Unicode letters, numbers, case folding and punctuation');

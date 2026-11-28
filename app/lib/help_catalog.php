@@ -198,6 +198,11 @@ function help_catalog_search(array $docs, string $query, int $limit): array {
     if ($limit < 1) return [];
     $tokens = help_catalog_search_tokens(help_catalog_search_query($query), 8);
     if ($tokens === []) return [];
+    // Use the same query stop words as Milepost's mp_help_westy_matches().
+    $stopWords = ['a', 'an', 'and', 'are', 'at', 'can', 'do', 'does', 'for', 'get', 'how', 'i', 'in',
+        'is', 'it', 'me', 'my', 'of', 'on', 'or', 'the', 'this', 'to', 'what', 'when', 'where',
+        'which', 'who', 'why', 'with', 'you', 'your'];
+    $tokens = array_diff($tokens, $stopWords) ?: $tokens;
 
     $matches = [];
     foreach ($docs as $doc) {

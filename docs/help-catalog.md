@@ -120,10 +120,12 @@ the labels archive.
 Never log search queries from the Guide page or `search_help`. The Guide uses a
 CSRF-protected POST to keep search words out of URLs and access logs. Search
 checks the title, keywords, summary and body of articles the person can read.
-It uses up to eight words from the first 100 characters. Safeharbor and Companion
-matches appear first, followed by 8 West ID matches. Each group is ranked by
-score, and ties keep the group's original order. The page shows up to ten
-matches and `search_help` returns up to five.
+It takes the first eight distinct words of two or more characters from the first
+100 characters. It skips common query words such as “how” and “my” unless all
+the words are common. Safeharbor, Companion and 8 West ID guides are ranked
+together by score. Ties follow the original help set order, with page guides
+ahead of ID guides. The page shows up to ten matches and `search_help` returns
+up to five.
 A page result jumps to its local `#anchor`. An ID result shows “ · 8 West ID”
 after the title and uses the server's HTTPS issuer origin. An unusable issuer
 origin leaves only local help in the results.
