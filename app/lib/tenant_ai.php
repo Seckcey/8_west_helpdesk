@@ -10,6 +10,23 @@ function safeharbor_tenant_ai_resolve(int $tenantId,string $action='status',?int
     $resolved=westy_tenant_ai_resolve(is_array($config)?$config:[],'safeharbor',(string)$tenantId,$action,$revision,$transport);
     // Safeharbor uses the base model. Keep other roles out of portal status and staff refresh comparisons.
     unset($resolved['role_overrides']);
+    return safeharbor_tenant_ai_priceable($resolved);
+}
+
+/** Only a signed `auth` of `subscription` is ever without a per-token charge. An API-key answer whose signed
+ * `input` or `output` rate is not a positive whole number cannot be priced, so it is handled exactly like an answer
+ * with no rates: every hold is at the SDK's ceiling rates, the cost of a call is unknown (never 0) and the charge is
+ * the hold. Every staff and portal read of an 8 West ID answer passes through here. A version 1 answer has no
+ * model_info and is returned as it came. */
+function safeharbor_tenant_ai_priceable(array $resolved):array
+{
+    $info=$resolved['model_info']??null;
+    if(!is_array($info) || !is_array($info['rates']??null) || westy_tenant_ai_auth($resolved)!=='api_key')return $resolved;
+    foreach(['input','output'] as $kind){
+        if(is_int($info['rates'][$kind]??null) && $info['rates'][$kind]>0)continue;
+        $info['rates']=null;$info['rates_basis']='unknown';$resolved['model_info']=$info;
+        break;
+    }
     return $resolved;
 }
 
