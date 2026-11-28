@@ -503,6 +503,111 @@ PHP);
     $seed($selection,'complete',json_encode(['known'=>true,'rounds'=>$round($usage,3)]),3,'2026-10-04.1');
     check($resumeV2($selection)==='admitted'&&$continued===1,'a version 1 attempt with a known cost continues as before');
 
+    // A subscription with no runner on this host is refused before anything is reserved. The customer is told
+    // only that Westy is unavailable; that it needs setup is written to the log, for staff.
+    $needsSetup=static fn():int=>substr_count((string)file_get_contents($log),'"reason":"needs_setup"');
+    $runnerSettings=$GLOBALS['admissionSettings'];$GLOBALS['admissionSettings']=[];
+    $seed($plan,'complete',$stored($plan,$cases['a subscription attempt with no reported usage'][1]));$before=$ledger();$logged=$needsSetup();
+    check($resumeV2($plan)==='ai_unavailable'&&$continued===0&&$ledger()===$before,
+        'a subscription with no runner is refused as unavailable, with nothing reserved or sent');
+    check($needsSetup()===$logged+1,'and the log, not the customer, is told it needs setup');
+    $GLOBALS['admissionSettings']=$runnerSettings;
+
+    // ── What the real run does when a continuation cannot be stored without typed text ──
+    // Gemini gave the computer-tool call no id, so the SDK derived one from its arguments and they cannot be
+    // removed. The run refuses the wait: the reply ends with a reason, and no continuation is written.
+    $gemini=$v2Selection('google','api_key',$v2Info($priced));
+    $geminiRecord=static function(array $part)use($gemini):array{
+        $record=['role'=>'provider','output'=>[$part],'auth'=>'api_key'];
+        foreach(['provider','model','effort','revision','credential_version'] as $field)$record[$field]=$gemini[$field];
+        return $record;
+    };
+    $yieldAfter=static function(array $typedPart)use($pdo,$context,$gemini,$geminiRecord,$messages,$operation,$usage):array{
+        $typedId=westy_tenant_ai_gemini_call($typedPart)['id'];
+        $history=[$messages[0],$geminiRecord($typedPart),['role'=>'tool','call_id'=>$typedId,'content'=>[['type'=>'text',
+            'text'=>json_encode(['result'=>['state'=>'executed','action_id'=>str_repeat('a',32)],'untrusted_observation'=>null],JSON_THROW_ON_ERROR)]]]];
+        // The model asks for a tool that is not offered. It is answered without being sent, and with little of
+        // the attempt's time left the run yields: this is the wait that would store the history above.
+        $provider=static function($chosen,$system,$input,$options,$emit,$alive)use($geminiRecord,$usage):array{
+            $part=['functionCall'=>['id'=>'fc_other','name'=>'not_offered','args'=>new stdClass()]];
+            return ['ok'=>true,'tool_calls'=>[['id'=>'fc_other','name'=>'not_offered','arguments'=>[]]],'continuation'=>$geminiRecord($part),'usage'=>$usage];
+        };
+        $GLOBALS['waits']=[];$GLOBALS['waitReplays']=[];$work=['reply'=>'','sources'=>[],'tools'=>[]];$quiet=static function(...$ignored):void{};
+        $result=portal_westy_ai_run($pdo,$context,$gemini,$history,$operation,$work,$quiet,$quiet,$quiet,$provider,
+            resolver:static fn()=>$gemini,deadline:microtime(true)+30);
+        return [$result,$GLOBALS['waitReplays']];
+    };
+    [$ended,$written]=$yieldAfter(['functionCall'=>['name'=>'cua_type_text','args'=>['pid'=>7,'text'=>'PRIVATE_TYPED_PASSWORD']]]);
+    check($ended['ok']===false&&$ended['reason']==='run_unavailable'&&$written===[]&&count($ended['rounds'])===1&&$ended['rounds'][0]['ok']===true,
+        'a Gemini computer-tool call with no id ends the reply instead of being stored, and its paid round keeps its receipt');
+    $logged=(string)file_get_contents($log);
+    check(str_contains($logged,'"event":"westy_replay_refused","why":"gemini_call_without_id"')&&!str_contains($logged,'PRIVATE_TYPED_PASSWORD'),
+        'the refusal is named in the log without the typed text');
+    [$ended,$written]=$yieldAfter(['functionCall'=>['id'=>'fc_typed','name'=>'cua_type_text','args'=>['pid'=>7,'text'=>'PRIVATE_TYPED_PASSWORD']],'thoughtSignature'=>'T1BBUVVF']);
+    check($ended['ok']===true&&($ended['waiting']??false)===true&&count($written)===1&&!str_contains($written[0],'PRIVATE_TYPED_PASSWORD')
+        &&str_contains($written[0],'"functionCall":{"id":"fc_typed","name":"cua_type_text","args":{"pid":7}},"thoughtSignature":"T1BBUVVF"'),
+        'the same call with an id from Gemini is stored without the typed text and the reply waits to continue');
+
+    // ── A cost above an estimated hold reaches the month's budget, so later attempts are admitted against it ──
+    // Two attempts of one xAI turn each cost more than their hold. The real final accounting closes both, and
+    // the real admission decides whether a third may start.
+    if(!function_exists('portal_westy_lock'))eval('function portal_westy_lock(PDO $pdo):string{return "";}');
+    $seed($grok,'pending','null');
+    $db->exec("UPDATE portal_westy_turns SET state='pending'");
+    $waitingReplay=$db->query('SELECT replay_json FROM portal_westy_tool_runs')->fetchColumn();
+    // The final accounting writes columns the admission checks above never read.
+    foreach(['portal_westy_turns'=>['reason_code TEXT','input_tokens INT','output_tokens INT'],'portal_westy_ai_attempts'=>['finished_at TEXT']] as $table=>$columns)
+        foreach($columns as $column)$db->exec('ALTER TABLE '.$table.' ADD COLUMN '.$column);
+    $month=gmdate('Y-m');$hold=$holdOf($grok);$heavyCost=westy_tenant_ai_cost($grok,$heavy);
+    $budget=static fn():int=>(int)$db->query('SELECT charged_microusd FROM portal_westy_budgets')->fetchColumn();
+    $attempts=static fn():array=>$db->query('SELECT id,state,reserve_microusd,charged_microusd,usage_json FROM portal_westy_ai_attempts ORDER BY sequence')->fetchAll();
+    $finish=static fn(int $attemptId,array $result):bool=>portal_westy_ai_finish($db,$scope,1,$attemptId,$task['conversation_id'],$month,$result,true,portal_westy_ai_settlement($grok));
+    $resumeHeavy=static function(int $sequence)use($db,$operation,$task,$grok,$heavy,&$continued):string{
+        $continued=0;
+        $provider=static function($chosen,$system,$input,$options,$emit,$alive)use(&$continued,$heavy):array{
+            $continued++;$emit('Continued after the tool.');return ['ok'=>true,'tool_calls'=>[],'usage'=>$heavy];
+        };
+        try{
+            \WestyAdmissionFixture\portal_westy_message($db,['desktop_renewal_proof'=>null],['action'=>'run_resume','operation'=>$operation,
+                'conversation'=>$task['conversation_id'],'sequence'=>$sequence],$provider,aiResolver:static fn()=>$grok);
+            return 'returned';
+        }catch(\WestyAdmissionFixture\ReachedRunner){return 'admitted';}
+        catch(PortalWestyException $error){return $error->reason;}
+    };
+    check($heavyCost>$hold&&$budget()===$hold,'before its accounting the first attempt holds its estimate in the budget');
+    $finish((int)$attempts()[0]['id'],['ok'=>true,'waiting'=>true,'usage'=>$heavy,'cost_micro_usd'=>$heavyCost,'rounds'=>$round($heavy,$heavyCost),
+        'data'=>['reply'=>'Working on it.','sources'=>[],'tools'=>[]]]);
+    $one=$attempts()[0];$oneReceipt=json_decode($one['usage_json'],true);
+    check($one['state']==='complete'&&(int)$one['charged_microusd']===$hold&&$oneReceipt['settled']==='estimate_exceeded'
+        &&$oneReceipt['under_recorded_microusd']===$heavyCost-$hold&&(int)$db->query('SELECT charged_microusd FROM portal_westy_turns')->fetchColumn()===$hold,
+        'the first attempt and its turn are recorded at the hold, with the amount above it on the receipt');
+    check($budget()===$heavyCost,'the budget is charged the whole computed cost of the first attempt');
+    check($resumeHeavy(1)==='admitted'&&$continued===1&&($GLOBALS['admissionResult']['cost_micro_usd']??null)===$heavyCost&&count($attempts())===2,
+        'the turn continues in a second attempt, which also costs more than its hold');
+    $two=$attempts()[1];$hold2=(int)$two['reserve_microusd'];
+    check($two['state']==='pending'&&$budget()===$heavyCost+$hold2,'the second hold is reserved on top of what the first attempt really cost');
+    $finish((int)$two['id'],$GLOBALS['admissionResult']+['data'=>$GLOBALS['admissionPartial']]);
+    $two=$attempts()[1];$twoReceipt=json_decode($two['usage_json'],true);$excess=$oneReceipt['under_recorded_microusd']+$twoReceipt['under_recorded_microusd'];
+    check($two['state']==='complete'&&(int)$two['charged_microusd']===$hold2&&$twoReceipt['settled']==='estimate_exceeded'&&$twoReceipt['under_recorded_microusd']===$heavyCost-$hold2,
+        'the second attempt is settled at its hold in the same way');
+    check($excess>0&&$budget()===$hold+$hold2+$excess&&$budget()===2*$heavyCost
+        &&(int)$db->query('SELECT charged_microusd FROM portal_westy_turns')->fetchColumn()===$hold+$hold2,
+        'the budget row carries both amounts above the holds; the turn carries the holds alone');
+    // The reply waits on a tool again. The monthly amount leaves one token less than the smallest hold a third
+    // attempt needs once both real costs are counted.
+    $bounds=portal_westy_ai_bounds($grok);$smallest=westy_tenant_ai_reserve($grok,$bounds['input'],min(1200,$bounds['output']),5);
+    $waitAgain=static function()use($db,$waitingReplay):void{
+        $db->prepare("UPDATE portal_westy_tool_runs SET state='waiting',sequence=2,pending_json=?,replay_json=?")->execute([json_encode(['kind'=>'continuation']),$waitingReplay]);
+    };
+    $monthly=$GLOBALS['admissionConfig']['monthly_microusd'];$GLOBALS['admissionConfig']['monthly_microusd']=$hold+$hold2+$excess+$smallest-1;
+    $waitAgain();$before=[$ledger(),$attempts()];
+    check($resumeHeavy(2)==='cost_limit'&&$continued===0&&[$ledger(),$attempts()]===$before,
+        'a later attempt is refused by the monthly amount, with nothing reserved or sent');
+    // The same ledger with only the holds in the budget, as it was recorded before, would have let it start.
+    $db->exec('UPDATE portal_westy_budgets SET charged_microusd='.($hold+$hold2));
+    check($resumeHeavy(2)==='admitted'&&$continued===1&&count($attempts())===3,'it is the amounts above the holds that refuse it');
+    $GLOBALS['admissionConfig']['monthly_microusd']=$monthly;
+
     // Computer assistance needs screenshots. The Grok and Gemini command-line clients take none, so a subscription
     // to either is offered the other tools only, even when its signed model description lists images.
     $GLOBALS['service']=static fn($serviceContext,$action,$input):array=>$state;
