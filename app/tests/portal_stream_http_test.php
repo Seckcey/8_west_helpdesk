@@ -32,6 +32,11 @@ function safeharbor_tenant_ai_resolve(int $tenant,string $action='status',?int $
         'tenant_slug'=>'provider-'.$tenant,'status'=>'active','revision'=>1,'credential_version'=>1,
         'api_key'=>'sk-synthetic-http-no-network']+westy_tenant_ai_selection('openai','gpt-6-luna','low');
 }
+// The same two helpers as lib/tenant_ai.php: this fixture has no subscription runner.
+function safeharbor_tenant_ai_runner():?array { return null; }
+function safeharbor_tenant_ai_ready(array $resolved):bool {
+    return ($resolved['status']??'')==='active' && westy_tenant_ai_auth($resolved)!=='subscription';
+}
 PHP;
 // Only this disposable copy gets explicit synthetic AI authority. Runtime has no test bypass.
 file_put_contents($runtime.'/lib/tenant_ai.php',$authority);
