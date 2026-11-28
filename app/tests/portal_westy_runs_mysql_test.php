@@ -258,6 +258,10 @@ $v2Turn=static function(string $operation)use($pdo):array{
     $q=$pdo->prepare('SELECT state,reason_code,reply_json,charged_microusd FROM portal_westy_turns WHERE operation_key=?');
     $q->execute([$operation]);return $q->fetch(PDO::FETCH_ASSOC);
 };
+$v2Budget=static function()use($pdo,$scope):int{
+    $q=$pdo->prepare('SELECT charged_microusd FROM portal_westy_budgets WHERE tenant_id=? AND client_id=? AND month_key=?');
+    $q->execute([$scope['tenant'],$scope['client'],gmdate('Y-m')]);return (int)$q->fetchColumn();
+};
 foreach([
     'a subscription turn with no reported usage'=>[$v2Answer('openai','subscription',$v2Info([])),null,null,'subscription'],
     'an xAI turn above its estimated hold'=>[$v2Answer('xai','api_key',$v2Info($v2Priced)),$v2Heavy,$v2Small,'estimate_exceeded'],
@@ -295,7 +299,11 @@ foreach([
         return [$started,$waiting,$first,['action'=>'run_resume','operation'=>$started['operation'],'conversation'=>$waiting['conversation_id'],'sequence'=>1]];
     };
 
+    $v2Before=$v2Budget();
     [$v2Started,$v2Run,$v2First,$v2Resume]=$v2Waiting();$v2Receipt=json_decode($v2First[0]['usage_json'],true);
+    // The attempt and the turn are recorded at the hold; a computed cost above it is charged to the month's budget.
+    check($v2Budget()-$v2Before===(int)$v2First[0]['charged_microusd']+($v2Receipt['under_recorded_microusd']??0),
+        'the month’s budget is charged the attempt and any computed cost above its hold: '.$v2Label);
     check($v2Calls===1&&$v2Queues===1&&$v2Run['state']==='waiting'&&count($v2First)===1&&$v2First[0]['state']==='complete'&&$v2First[0]['catalog_version']==='answer-v2',
         'the tool is queued once and its completed attempt waits for the receipt: '.$v2Label);
     check($v2Receipt['known']===false&&($v2Receipt['settled']??null)===$v2SettledAs&&(int)$v2First[0]['charged_microusd']===(int)$v2First[0]['reserve_microusd']

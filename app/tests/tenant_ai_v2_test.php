@@ -470,10 +470,12 @@ v2_use('xai');
 $heavy=['input'=>1000,'cached_input'=>0,'cache_write'=>0,'cache_write_1h'=>0,'output'=>400000];
 $s=$settle($answered($heavy));$over=westy_tenant_ai_cost($s['selection'],$heavy)-$s['reserve'];
 check(portal_westy_ai_settlement($s['selection'])==='xai_estimate' && $over>0 && $s['row']['state']==='complete'
-    && (int)$s['row']['charged_microusd']===$s['reserve'] && $s['budget']===$s['reserve'] && (int)$s['turn']['charged_microusd']===$s['reserve']
+    && (int)$s['row']['charged_microusd']===$s['reserve'] && (int)$s['turn']['charged_microusd']===$s['reserve']
     && $s['receipt']['known']===false && $s['receipt']['settled']==='estimate_exceeded' && $s['receipt']['under_recorded_microusd']===$over
     && $s['receipt']['rounds'][0]['cost_micro_usd']===$over+$s['reserve'] && $s['resumable'],
-    'an xAI attempt above its estimated hold is charged the hold, flagged with the amount left unrecorded, and its turn may continue');
+    'an xAI attempt above its estimated hold is charged the hold, flagged with the amount above it, and its turn may continue');
+check($s['budget']===$s['reserve']+$over && $s['budget']===westy_tenant_ai_cost($s['selection'],$heavy),
+    'the month’s budget carries the whole computed cost: the hold and the amount above it');
 $s=$settle($answered($usageOf));
 check($s['receipt']===['known'=>true,'rounds'=>[['round'=>1,'ok'=>true,'usage'=>$usageOf,'cost_micro_usd'=>260]]] && (int)$s['row']['charged_microusd']===260 && $s['resumable'],
     'an xAI attempt within its hold is simply known');
@@ -483,10 +485,12 @@ check($s['row']['state']==='complete' && $s['receipt']['known']===false && !isse
 $s=$settle(static fn():array=>['ok'=>false,'reason'=>'provider_invalid','usage'=>$heavy]);
 check($s['row']['state']==='unavailable' && !isset($s['receipt']['settled']) && $s['receipt']['under_recorded_microusd']===$over && !$s['resumable'],
     'a failed xAI attempt above its hold is flagged but never settled');
+check((int)$s['row']['charged_microusd']===$s['reserve'] && $s['budget']===$s['reserve']+$over,'its computed cost above the hold is in the month’s budget too');
 foreach($notCompleted as $how=>$provider){
     $s=$settle($provider);
     check($s['row']['state']==='unavailable' && !isset($s['receipt']['settled']) && !isset($s['receipt']['under_recorded_microusd']) && !$s['resumable'],
         'an xAI attempt that did not complete is never settled: '.$how);
+    check($s['budget']===$s['reserve'],'and with no computed cost the budget holds exactly its reservation: '.$how);
 }
 // A settled receipt continues only the selection that settles that way, charged exactly its hold.
 $s=$settle($answered($heavy));$settled=$s;

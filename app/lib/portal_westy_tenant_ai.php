@@ -640,9 +640,10 @@ function portal_westy_ai_settlement(array $selection):?string
  *  - `subscription`: at 0, whether or not the lab's client reported usage. The hold must be 0.
  *  - `reservation`: an unknown-rate model, at its hold, which is what it is charged. No cost was computed.
  *  - `estimate_exceeded`: an xAI estimate hold that the computed cost went above, at the hold, with the amount
- *    left unrecorded in `under_recorded_microusd`.
+ *    above it in `under_recorded_microusd`.
  * An xAI attempt that ended some other way after a cost above its hold was computed is not settled, but the
- * under-recorded amount is still written. */
+ * under-recorded amount is still written. Wherever that amount is written, portal_westy_ai_finish also adds it to
+ * the month's budget: only the attempt and the turn are recorded at the hold. */
 function portal_westy_ai_settle(?string $settlement,array $result,bool $known,int $reserve):array
 {
     if($settlement===null || $known)return [];
@@ -707,7 +708,8 @@ function portal_westy_ai_finish(PDO $pdo,array $scope,int $turnId,int $attemptId
         $available=$deliver && ($result['ok']??false)===true;
         $q=$pdo->prepare("UPDATE portal_westy_ai_attempts SET state=?,charged_microusd=?,usage_json=?,finished_at=? WHERE id=? AND state='pending'");
         // A version 2 attempt also records how it was settled; the charge above is not changed by it.
-        $receipt=['known'=>$known,'rounds'=>$result['rounds']??[]]+portal_westy_ai_settle($settlement,$result,$known,$reserve);
+        $settled=portal_westy_ai_settle($settlement,$result,$known,$reserve);
+        $receipt=['known'=>$known,'rounds'=>$result['rounds']??[]]+$settled;
         if($deliver && !empty($result['help_searches']))$receipt['help_searches']=$result['help_searches'];
         $q->execute([$available?'complete':'unavailable',$charge,json_encode($receipt,JSON_THROW_ON_ERROR),gmdate('Y-m-d H:i:s'),$attemptId]);
         $input=$known?array_sum(array_intersect_key($usage,array_flip(['input','cached_input','cache_write','cache_write_1h']))):null;
@@ -735,6 +737,15 @@ function portal_westy_ai_finish(PDO $pdo,array $scope,int $turnId,int $attemptId
         if($refund>0){
             $q=$pdo->prepare('UPDATE portal_westy_budgets SET charged_microusd=charged_microusd-? WHERE tenant_id=? AND client_id=? AND month_key=? AND charged_microusd>=?');
             $q->execute([$refund,$scope['tenant'],$scope['client'],$month,$refund]);
+            if($q->rowCount()!==1)throw new LogicException('budget charge mismatch');
+        }
+        // A cost computed above an estimated hold. The attempt and the turn stay at the hold, which the
+        // database does not let a charge exceed. The month's budget carries the rest, in this transaction,
+        // so the next attempt is admitted against what was spent and not against the holds alone.
+        $excess=$settled['under_recorded_microusd']??0;
+        if($excess>0){
+            $q=$pdo->prepare('UPDATE portal_westy_budgets SET charged_microusd=charged_microusd+? WHERE tenant_id=? AND client_id=? AND month_key=?');
+            $q->execute([$excess,$scope['tenant'],$scope['client'],$month]);
             if($q->rowCount()!==1)throw new LogicException('budget charge mismatch');
         }
         $pdo->commit();
