@@ -31,6 +31,7 @@ function cfg(string $key,mixed $default=null):mixed{return $GLOBALS['CONFIG'][$k
 function current_user():array{return ['id'=>7,'tenant_id'=>17];}
 function portal_westy_terminal_installed(PDO $pdo):bool{return true;}
 function portal_westy_tools_enabled():bool{return true;}
+function portal_westy_lock(PDO $pdo):string{return '';}
 const V2_TOOL_SCHEMA=['type'=>'object','properties'=>['process_id'=>['type'=>'string','pattern'=>'^[a-f0-9]{32}$'],
     'pattern'=>['type'=>'string','maxLength'=>40],'steps'=>['type'=>'array','items'=>['type'=>'string','pattern'=>'^[a-z]+$']]],
     'required'=>['process_id'],'additionalProperties'=>false];
@@ -78,6 +79,24 @@ function v2_answers():array
             'model_info'=>v2_info($subscription),'runner'=>['connection'=>V2_CONNECTION]],
         'claude_plan'=>['version'=>2,'provider'=>'anthropic','auth'=>'subscription','model'=>'claude-opus-5-5','effort'=>'low',
             'model_info'=>v2_info($subscription),'runner'=>['connection'=>V2_CONNECTION]],
+        // The signed description lists `image`, but the Grok and Gemini command-line clients take none.
+        'grok_plan'=>['version'=>2,'provider'=>'xai','auth'=>'subscription','model'=>'grok-4-7','effort'=>'low',
+            'model_info'=>v2_info($subscription),'runner'=>['connection'=>V2_CONNECTION]],
+        'gemini_plan'=>['version'=>2,'provider'=>'google','auth'=>'subscription','model'=>'gemini-3-pro','effort'=>'low',
+            'model_info'=>v2_info($subscription),'runner'=>['connection'=>V2_CONNECTION]],
+        // API keys with no usable price: none at all, or a zero input or output rate.
+        'unpriced'=>['version'=>2,'provider'=>'google','auth'=>'api_key','model'=>'gemini-next','effort'=>'low',
+            'model_info'=>v2_info(['rates'=>null,'rates_basis'=>'unknown']),'key'=>'AIza'.str_repeat('Synthetic',4)],
+        'zero_input'=>['version'=>2,'provider'=>'openai','auth'=>'api_key','model'=>'gpt-7-new','effort'=>'low',
+            'model_info'=>v2_info(['rates'=>['input'=>0]+V2_RATES])],
+        'zero_output'=>['version'=>2,'provider'=>'openai','auth'=>'api_key','model'=>'gpt-7-new','effort'=>'low',
+            'model_info'=>v2_info(['rates'=>['output'=>0]+V2_RATES])],
+        'zero_both'=>['version'=>2,'provider'=>'openai','auth'=>'api_key','model'=>'gpt-7-new','effort'=>'low',
+            'model_info'=>v2_info(['rates'=>array_fill_keys(WESTY_TENANT_AI_RATE_KINDS,0)])],
+        'negative_rate'=>['version'=>2,'provider'=>'openai','auth'=>'api_key','model'=>'gpt-7-new','effort'=>'low',
+            'model_info'=>v2_info(['rates'=>['output'=>-1]+V2_RATES])],
+        'missing_rate'=>['version'=>2,'provider'=>'openai','auth'=>'api_key','model'=>'gpt-7-new','effort'=>'low',
+            'model_info'=>v2_info(['rates'=>array_diff_key(V2_RATES,['output'=>1])])],
     ];
 }
 function v2_use(string $answer,?array $runner=null):void
@@ -288,6 +307,200 @@ $long=$status();$refused=null;
 try{portal_westy_ai_selection($long,[]);}catch(PortalWestyException $e){$refused=$e->reason;}
 check($long['status']==='active' && $refused==='ai_unavailable' && !portal_westy_ai_runnable($long) && portal_westy_ai_display($long)===null,
     'a model id longer than the portal can record is unavailable in the portal');
+// ── What a portal customer's browser is sent: the same fields whatever the MSP's lab or way of paying ──
+$source=file_get_contents(__DIR__.'/../lib/portal_westy.php');
+$start=strpos($source,'function portal_westy_state(');$end=$start===false?false:strpos($source,'function portal_westy_receipt_url(',$start);
+if($start===false || $end===false)throw new LogicException('Portal state boundary changed');
+// The real portal_westy_state(), with only the signed-in customer and the settings file replaced. The customer has
+// no conversation yet, so it returns before the ledger is read.
+eval('namespace V2PortalState; use \\PDO; use \\PortalWestyException;'
+    .'function portal_westy_config():array{return ["enabled"=>true,"ai_enabled"=>true,"api_key"=>"","retention_days"=>30];}'
+    .'function portal_westy_scope(PDO $pdo,array $context):array{return ["tenant"=>17,"role"=>"owner"];}'
+    .'function portal_role_can_write_tickets(string $role):bool{return true;}'
+    .'function portal_westy_account(PDO $pdo,array $scope):?array{return null;}'
+    .substr($source,$start,$end-$start));
+$stateKeys=['enabled','ai_available','ai_status','ai_model','retention_days','can_write','conversation','turns','draft','conversations','tools_enabled'];
+$statusKeys=['status','provider','model','effort','revision','credential_version'];
+foreach(['v1'=>[null,'GPT-6 Luna'],'xai'=>[null,'Grok 4.7'],'unpriced'=>[null,'Synthetic model'],'subscription'=>[V2_RUNNER,'Synthetic model'],
+    'grok_plan'=>[V2_RUNNER,'Synthetic model']] as $answer=>[$runner,$label]){
+    v2_use($answer,$runner);$signed=$status();
+    $state=\V2PortalState\portal_westy_state($pdo,[]);
+    $sent=array_keys($state['ai_status']);sort($sent);$expected=$statusKeys;sort($expected);
+    check(array_keys($state)===$stateKeys && $sent===$expected,
+        'the customer-visible state and its AI status have exactly the fields they had before version 2: '.$answer);
+    check($state['ai_status']==array_intersect_key($signed,array_flip($statusKeys)) && $state['ai_available']===true
+        && array_keys($state['ai_model'])===['model','effort'] && $state['ai_model']['model']===$label,'the AI status holds only those signed values, and the model is named through ai_model: '.$answer);
+    $wire=json_encode($state,JSON_THROW_ON_ERROR);
+    foreach(['"auth"','subscription','api_key','model_label','model_info','rates','runner',V2_CONNECTION] as $private)
+        check(!str_contains($wire,$private),'nothing sent to a customer says how the MSP pays for its AI: '.$answer.' / '.$private);
+}
+v2_use('v1');
+check(\V2PortalState\portal_westy_state($pdo,[])['ai_status']===westy_tenant_ai_public_status($status()),'for a version 1 answer the customer is sent what the shared allowlist always gave');
+v2_use('subscription');
+$state=\V2PortalState\portal_westy_state($pdo,[]);
+$sent=array_keys($state['ai_status']);sort($sent);$expected=$statusKeys;sort($expected);
+check(array_keys($state)===$stateKeys && $sent===$expected && $state['ai_available']===false && $state['ai_model']===null
+    && !str_contains(json_encode($state),'subscription'),'a subscription that needs setup is shown as not available, with the same fields');
+
+// ── Only a subscription is ever free: an API key with a zero input or output rate is priced as unknown ──
+$ceiling=westy_tenant_ai_ceiling_rates();
+$ceilingHold=(int)ceil((66048*max($ceiling['input'],$ceiling['cache_write'],$ceiling['cache_write_1h'])+8000*$ceiling['output'])*5/1000000);
+check($ceilingHold>0 && westy_tenant_ai_reserve(westy_tenant_ai_selection_v2('openai','api_key','gpt-7-new','low',v2_answers()['zero_both']['model_info']),66048,8000,5)===0,
+    'the shared SDK alone would hold nothing for an API key whose signed rates are all zero');
+foreach(['zero_input','zero_output','zero_both'] as $answer){
+    v2_use($answer);$zero=$status();
+    check($zero['status']==='active' && $zero['auth']==='api_key' && $zero['model_info']['rates']===null && $zero['model_info']['rates_basis']==='unknown'
+        && $zero['model_info']['label']==='Synthetic model','an API-key answer with a zero rate reaches the host as one with no rates: '.$answer);
+    $hold=westy_tenant_ai_reservation($zero,66048,8000,5);
+    check($hold['micro_usd']===$ceilingHold && $hold['estimate_reasons']===['unknown_rates'] && westy_tenant_ai_cost($zero,$usageOf)===null
+        && portal_westy_ai_output_allowance($zero,0)===null && portal_westy_ai_settlement($zero)==='unknown_rates',
+        'its hold is at the ceiling rates, its cost is unknown and a spent budget refuses it: '.$answer);
+    $seen=null;
+    $r=$portal(static function(array $selection)use(&$seen,$usageOf):array{$seen=$selection;return ['ok'=>true,'tool_calls'=>[],'usage'=>$usageOf];});
+    check($r['ok'] && $r['cost_micro_usd']===null && $r['usage']===null && $r['rounds'][0]['cost_micro_usd']===null && $seen['model_info']['rates']===null,
+        'a portal round on it is never recorded at 0: '.$answer);
+    $r=$staff();
+    check($r['ok'] && $r['usage']===$usageOf && $r['cost_micro_usd']===null && $r['auth']==='api_key','a staff call on it reports an unknown cost, never 0: '.$answer);
+}
+foreach(['negative_rate','missing_rate'] as $answer){
+    v2_use($answer);
+    check($status()===['status'=>'unavailable'] && !ai_enabled() && $staff()['ok']===false && $f['lab']===[],'a negative or missing rate is refused outright by the shared client: '.$answer);
+}
+v2_use('xai');
+check($status()['model_info']['rates']===V2_RATES && $status()['model_info']['rates_basis']==='provider','a priced API-key answer is passed on as signed');
+v2_use('v1');
+check(safeharbor_tenant_ai_priceable($status())===$status() && !array_key_exists('model_info',$status()),'a version 1 answer is passed on untouched');
+
+// ── Screenshots on a subscription: OpenAI and Claude plans take them, Grok and Gemini plans do not ──
+foreach(['subscription'=>true,'claude_plan'=>true,'grok_plan'=>false,'gemini_plan'=>false] as $answer=>$images){
+    v2_use($answer,V2_RUNNER);$plan=$status();
+    $tools=portal_westy_ai_tools($pdo,[],$plan,$reason,$referenceOnly);
+    check(in_array('image',westy_tenant_ai_route($plan)['capabilities'],true) && portal_westy_ai_takes_images($plan,westy_tenant_ai_route($plan)['capabilities'])===$images
+        && array_column($tools,'name')===['list_computers'] && $reason===($images?'adapter_unavailable':'unsupported_model') && $referenceOnly===false,
+        'computer assistance on a subscription follows what the lab client can take: '.$answer);
+}
+foreach(['xai','google'] as $answer){
+    v2_use($answer);portal_westy_ai_tools($pdo,[],$status(),$reason,$referenceOnly);
+    check($reason==='adapter_unavailable','an API-key model with images is still offered computer assistance: '.$answer);
+}
+
+// ── Settling a completed version 2 attempt, so its turn can continue after a tool that waits ──
+$ledger=new PDO('sqlite::memory:',null,null,[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_DEFAULT_FETCH_MODE=>PDO::FETCH_ASSOC]);
+$ledger->exec('CREATE TABLE portal_westy_accounts(scope_key TEXT,tenant_id INT,client_id INT,conversation_key TEXT);
+    CREATE TABLE portal_westy_turns(id INTEGER PRIMARY KEY,scope_key TEXT,tenant_id INT,client_id INT,conversation_key TEXT,state TEXT,input_text TEXT,
+        reply_json TEXT,expires_at TEXT,reason_code TEXT,charged_microusd INT,input_tokens INT,output_tokens INT,finished_at TEXT);
+    CREATE TABLE portal_westy_ai_attempts(id INTEGER PRIMARY KEY,turn_id INT,sequence INT,tenant_id INT,client_id INT,scope_key TEXT,provider TEXT,
+        model_name TEXT,catalog_version TEXT NOT NULL,ai_revision INT,credential_version INT,desktop_task_id TEXT,request_fingerprint TEXT,state TEXT,
+        reserve_microusd INT,charged_microusd INT,created_at TEXT,usage_json TEXT,finished_at TEXT);
+    CREATE TABLE portal_westy_budgets(tenant_id INT,client_id INT,month_key TEXT,charged_microusd INT);');
+/** One whole attempt as the portal makes it: the hold and how it settles from the signed selection, the real run
+ * and the real final accounting. `resumable` is the portal's own test for continuing the turn. */
+$settle=static function(?callable $provider,bool $authorized=true)use($ledger,$portal,$status):array{
+    $selection=$status();$scope=['tenant'=>17,'client'=>3,'key'=>str_repeat('a',64)];$conversation=str_repeat('b',32);$month=gmdate('Y-m');
+    $bounds=portal_westy_ai_bounds($selection);$reserve=westy_tenant_ai_reserve($selection,$bounds['input'],$bounds['output'],5);
+    foreach(['accounts','turns','ai_attempts','budgets'] as $table)$ledger->exec('DELETE FROM portal_westy_'.$table);
+    $ledger->prepare('INSERT INTO portal_westy_accounts VALUES(?,?,?,?)')->execute([$scope['key'],17,3,$conversation]);
+    $ledger->prepare('INSERT INTO portal_westy_turns VALUES(1,?,17,3,?,?,?,NULL,?,?,?,NULL,NULL,NULL)')
+        ->execute([$scope['key'],$conversation,'pending','Synthetic question',gmdate('Y-m-d H:i:s',time()+1000),'',$reserve]);
+    $ledger->prepare('INSERT INTO portal_westy_budgets VALUES(17,3,?,?)')->execute([$month,$reserve]);
+    $ledger->beginTransaction();$id=portal_westy_ai_attempt($ledger,1,$scope,$selection,$reserve,null,str_repeat('f',64));$ledger->commit();
+    $result=$portal($provider,$bounds['output'])+['data'=>['reply'=>'Synthetic answer']];
+    portal_westy_ai_finish($ledger,$scope,1,$id,$conversation,$month,$result,$authorized,portal_westy_ai_settlement($selection));
+    $row=$ledger->query('SELECT * FROM portal_westy_ai_attempts')->fetch();$receipt=json_decode($row['usage_json'],true);
+    return ['row'=>$row,'receipt'=>$receipt,'reserve'=>$reserve,'turn'=>$ledger->query('SELECT * FROM portal_westy_turns')->fetch(),
+        'budget'=>(int)$ledger->query('SELECT charged_microusd FROM portal_westy_budgets')->fetchColumn(),'selection'=>$selection,
+        'resumable'=>$row['state']==='complete' && portal_westy_ai_resumable($receipt,$row,$selection)];
+};
+$answered=static fn(?array $usage):callable=>static fn():array=>['ok'=>true,'tool_calls'=>[],'usage'=>$usage];
+$lost=static fn():array=>['ok'=>false,'reason'=>'provider_unavailable','usage'=>null];
+$timedOut=static function():array{throw new RuntimeException('provider_unavailable');};
+$interrupted=static function():array{throw new PortalWestyException('interrupted');};
+$notCompleted=['a lost reply'=>$lost,'a timeout'=>$timedOut,'an interruption'=>$interrupted];
+
+// Version 1: the rule and the stored receipt are what they were.
+v2_use('v1');
+check(portal_westy_ai_settlement($status())===null && portal_westy_ai_settlement(['status'=>'active','revision'=>1,'credential_version'=>0,'api_key'=>'unused']
+    +westy_tenant_ai_selection('openai','gpt-6.1-sol','medium'))===null,'a version 1 selection and the internal legacy selection have no settlement');
+$s=$settle($answered($usageOf));
+check($s['receipt']===['known'=>true,'rounds'=>[['round'=>1,'ok'=>true,'usage'=>$usageOf,'cost_micro_usd'=>15]]] && (int)$s['row']['charged_microusd']===15
+    && $s['budget']===15 && $s['resumable'],'a version 1 attempt with a known cost stores the same receipt and may continue');
+$s=$settle($answered(null));
+check($s['receipt']===['known'=>false,'rounds'=>[['round'=>1,'ok'=>true,'usage'=>null,'cost_micro_usd'=>null]]] && $s['row']['state']==='complete'
+    && (int)$s['row']['charged_microusd']===$s['reserve'] && $s['budget']===$s['reserve'] && !$s['resumable'],
+    'a version 1 attempt that completed with unknown usage keeps its whole hold and may not continue, as before');
+check(!portal_westy_ai_resumable(['known'=>false,'settled'=>'reservation'],['catalog_version'=>'answer-v2']+$s['row'],$s['selection'])
+    && !portal_westy_ai_resumable(null,$s['row'],$s['selection']) && portal_westy_ai_settle(null,['ok'=>true,'rounds'=>[['ok'=>true]]],false,0)===[],
+    'nothing settles a version 1 attempt, whatever its receipt says');
+
+// 1. A subscription turn whose lab client reported no usage: settled at 0.
+v2_use('subscription',V2_RUNNER);$f['usage']=false;
+$s=$settle(null);
+check($s['reserve']===0 && $s['row']['state']==='complete' && (int)$s['row']['charged_microusd']===0 && $s['budget']===0 && (int)$s['turn']['charged_microusd']===0
+    && $s['receipt']['known']===false && $s['receipt']['settled']==='subscription' && !isset($s['receipt']['under_recorded_microusd'])
+    && $s['receipt']['rounds'][0]===['round'=>1,'ok'=>true,'usage'=>null,'cost_micro_usd'=>null] && $s['resumable'],
+    'a completed subscription attempt with no reported usage is settled at 0 and its turn may continue');
+$f['usage']=true;$s=$settle(null);
+check($s['receipt']['known']===true && !isset($s['receipt']['settled']) && (int)$s['turn']['input_tokens']===5200 && $s['resumable'],
+    'a subscription attempt with reported usage is simply known, with its tokens recorded');
+foreach($notCompleted as $how=>$provider){
+    $s=$settle($provider);
+    check($s['row']['state']==='unavailable' && $s['receipt']['known']===false && !isset($s['receipt']['settled']) && !$s['resumable']
+        && !portal_westy_ai_resumable($s['receipt'],['state'=>'complete']+$s['row'],$s['selection']),'a subscription attempt that did not complete is never settled: '.$how);
+}
+$f['usage']=false;$s=$settle(null,false);
+check($s['row']['state']==='unavailable' && !$s['resumable'],'a completed attempt whose delivery lost its authority is not continued either');
+$f['usage']=true;
+
+// 2. An API-key model with no known rates: settled at its hold, which is what it is charged.
+foreach(['unpriced','zero_both'] as $answer){
+    v2_use($answer);$s=$settle($answered($usageOf));
+    check($s['reserve']>0 && $s['row']['state']==='complete' && (int)$s['row']['charged_microusd']===$s['reserve'] && $s['budget']===$s['reserve']
+        && $s['receipt']['known']===false && $s['receipt']['settled']==='reservation' && !isset($s['receipt']['under_recorded_microusd'])
+        && $s['receipt']['rounds'][0]['usage']===$usageOf && $s['receipt']['rounds'][0]['cost_micro_usd']===null && $s['resumable'],
+        'a completed unknown-rate attempt is settled at its hold and its turn may continue: '.$answer);
+    foreach($notCompleted as $how=>$provider){
+        $s=$settle($provider);
+        check($s['row']['state']==='unavailable' && (int)$s['row']['charged_microusd']===$s['reserve'] && !isset($s['receipt']['settled']) && !$s['resumable'],
+            'an unknown-rate attempt that did not complete keeps its hold and is never settled: '.$answer.' / '.$how);
+    }
+}
+
+// 3. An xAI turn whose computed cost is above its estimated hold: settled at the hold and flagged.
+v2_use('xai');
+$heavy=['input'=>1000,'cached_input'=>0,'cache_write'=>0,'cache_write_1h'=>0,'output'=>400000];
+$s=$settle($answered($heavy));$over=westy_tenant_ai_cost($s['selection'],$heavy)-$s['reserve'];
+check(portal_westy_ai_settlement($s['selection'])==='xai_estimate' && $over>0 && $s['row']['state']==='complete'
+    && (int)$s['row']['charged_microusd']===$s['reserve'] && $s['budget']===$s['reserve'] && (int)$s['turn']['charged_microusd']===$s['reserve']
+    && $s['receipt']['known']===false && $s['receipt']['settled']==='estimate_exceeded' && $s['receipt']['under_recorded_microusd']===$over
+    && $s['receipt']['rounds'][0]['cost_micro_usd']===$over+$s['reserve'] && $s['resumable'],
+    'an xAI attempt above its estimated hold is charged the hold, flagged with the amount left unrecorded, and its turn may continue');
+$s=$settle($answered($usageOf));
+check($s['receipt']===['known'=>true,'rounds'=>[['round'=>1,'ok'=>true,'usage'=>$usageOf,'cost_micro_usd'=>260]]] && (int)$s['row']['charged_microusd']===260 && $s['resumable'],
+    'an xAI attempt within its hold is simply known');
+$s=$settle($answered(null));
+check($s['row']['state']==='complete' && $s['receipt']['known']===false && !isset($s['receipt']['settled']) && !$s['resumable'],
+    'an xAI attempt that completed without usage has an uncertain cost and may not continue');
+$s=$settle(static fn():array=>['ok'=>false,'reason'=>'provider_invalid','usage'=>$heavy]);
+check($s['row']['state']==='unavailable' && !isset($s['receipt']['settled']) && $s['receipt']['under_recorded_microusd']===$over && !$s['resumable'],
+    'a failed xAI attempt above its hold is flagged but never settled');
+foreach($notCompleted as $how=>$provider){
+    $s=$settle($provider);
+    check($s['row']['state']==='unavailable' && !isset($s['receipt']['settled']) && !isset($s['receipt']['under_recorded_microusd']) && !$s['resumable'],
+        'an xAI attempt that did not complete is never settled: '.$how);
+}
+// A settled receipt continues only the selection that settles that way, charged exactly its hold.
+$s=$settle($answered($heavy));$settled=$s;
+check(!portal_westy_ai_resumable($s['receipt'],['catalog_version'=>'2026-10-04.1']+$s['row'],$s['selection'])
+    && !portal_westy_ai_resumable($s['receipt'],['charged_microusd'=>$s['reserve']-1]+$s['row'],$s['selection'])
+    && !portal_westy_ai_resumable(['settled'=>'subscription']+$s['receipt'],$s['row'],$s['selection'])
+    && !portal_westy_ai_resumable(['settled'=>'reservation']+$s['receipt'],$s['row'],$s['selection']),
+    'a settled receipt does not continue a turn when the attempt record or the way of settling does not match');
+v2_use('google');
+check(portal_westy_ai_settlement($status())===null && !portal_westy_ai_resumable($settled['receipt'],$settled['row'],$status()),
+    'a version 2 API-key model whose hold is a true bound has no settlement');
+$s=$settle($answered(null));
+check($s['row']['state']==='complete' && $s['receipt']===['known'=>false,'rounds'=>[['round'=>1,'ok'=>true,'usage'=>null,'cost_micro_usd'=>null]]] && !$s['resumable'],
+    'and keeps the original rule: unknown usage on a completed attempt may not continue');
 $logged=(string)file_get_contents($log);
 check(!str_contains($logged,V2_CONNECTION) && !str_contains($logged,V2_RUNNER['secret']) && !str_contains($logged,'synthetic'.'synthetic'),
     'no key, connection reference or runner secret was written to the log');

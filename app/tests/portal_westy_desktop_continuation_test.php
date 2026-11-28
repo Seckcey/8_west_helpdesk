@@ -403,6 +403,124 @@ PHP);
     check($saved['tools'][0]['awaiting_run']===false&&$saved['tools'][1]['name']==='desktop_windows'
         &&!str_contains($saved['reply'],'ADMISSION_PROVISIONAL')&&!str_contains(json_encode($saved),'PRIVATE_WINDOW'),
         'actual admission updates the awaiting receipt and saves only public discovery and final text');
+
+    // ── Version 2 answers through the same actual admission ──
+    // A tool that waits ends its attempt; the reply continues only from an attempt whose accounting is final. For
+    // a version 2 selection that includes a completed attempt that was settled: a subscription with no reported
+    // usage, an API-key model with no known rates, and an xAI attempt above its estimated hold.
+    if(!function_exists('cfg'))eval('function cfg(string $key,mixed $default=null):mixed{return $GLOBALS["admissionSettings"][$key]??$default;}');
+    $GLOBALS['admissionSettings']=['tenant_ai'=>['runner'=>['url'=>'unix:/run/8west-subscription-runner/runner.sock','app'=>'safeharbor','secret'=>str_repeat('b',64)]]];
+    $v2Info=static fn(array $over):array=>$over+['label'=>'Synthetic model','efforts'=>['low'],'default_effort'=>'low','max_input_tokens'=>200000,
+        'max_output_tokens'=>16000,'capabilities'=>['text','structured','tools'],'rates'=>null,'rates_basis'=>'subscription'];
+    $v2Selection=static fn(string $lab,string $auth,array $info):array=>['version'=>2,'status'=>'active','revision'=>4,'credential_version'=>1]
+        +westy_tenant_ai_selection_v2($lab,$auth,'synthetic-model','low',$info)
+        +($auth==='subscription'?['runner'=>['connection'=>'c_'.str_repeat('s',43)]]:['api_key'=>'synthetic-no-network']);
+    $priced=['rates'=>['input'=>2000000,'cached_input'=>500000,'cache_write'=>0,'cache_write_1h'=>0,'output'=>6000000],'rates_basis'=>'provider'];
+    $plan=$v2Selection('openai','subscription',$v2Info([]));
+    $unpriced=$v2Selection('openai','api_key',$v2Info(['rates'=>null,'rates_basis'=>'unknown']));
+    $grok=$v2Selection('xai','api_key',$v2Info($priced));
+    $holdOf=static function(array $selected):int{$bounds=portal_westy_ai_bounds($selected);return westy_tenant_ai_reserve($selected,$bounds['input'],$bounds['output'],5);};
+    $heavy=['input'=>1000,'cached_input'=>0,'cache_write'=>0,'cache_write_1h'=>0,'output'=>400000];
+    $round=static fn(?array $used,?int $cost,bool $ok=true):array=>[['round'=>1,'ok'=>$ok,'usage'=>$used,'cost_micro_usd'=>$cost]];
+    /** The receipt the real final accounting stores for a first attempt that ended this way. */
+    $stored=static fn(array $selected,array $result):string=>json_encode(['known'=>false,'rounds'=>$result['rounds']]
+        +portal_westy_ai_settle(portal_westy_ai_settlement($selected),$result,false,$holdOf($selected)),JSON_THROW_ON_ERROR);
+    /** A turn whose first attempt asked for a tool, got its receipt and yielded; the reply is waiting to continue. */
+    $seed=static function(array $selected,string $attemptState,string $receipt,?int $charged=null,?string $catalog='answer-v2')use($db,$scope,$operation,$task,$messages,$expires,$now,$holdOf):void{
+        foreach(['turns','tool_runs','ai_attempts','budgets'] as $table)$db->exec('DELETE FROM portal_westy_'.$table);
+        $hold=$holdOf($selected);$charged??=$hold;
+        $db->prepare('INSERT INTO portal_westy_turns VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)')->execute([1,1,11,$scope['key'],$operation,$task['conversation_id'],
+            'complete','Inspect the requested synthetic browser.',json_encode(['reply'=>'Working on it.','sources'=>[],'tools'=>[]]),$expires,$now,$hold,$charged,$now]);
+        $call=westy_tenant_ai_auth($selected)==='subscription'
+            ?['type'=>'tool_call','id'=>'waited-call','name'=>'exec_command','arguments'=>(object)['command'=>'synthetic']]
+            :['type'=>'function_call','call_id'=>'waited-call','name'=>'exec_command','arguments'=>'{"command":"synthetic"}'];
+        $continuation=['role'=>'provider','output'=>[$call]]+(array_key_exists('model_info',$selected)?['auth'=>$selected['auth']]:[]);
+        foreach(['provider','model','effort','revision','credential_version'] as $field)$continuation[$field]=$selected[$field];
+        $db->prepare('INSERT INTO portal_westy_tool_runs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)')->execute([1,1,11,$scope['key'],$operation,$task['conversation_id'],
+            'waiting',1,json_encode(['kind'=>'continuation']),portal_westy_run_replay([$messages[0],$continuation,['role'=>'tool','call_id'=>'waited-call',
+                'content'=>[['type'=>'text','text'=>json_encode(['untrusted_result'=>['state'=>'completed','exit_code'=>0]],JSON_THROW_ON_ERROR)]]]]),
+            'companion',hash('sha256',session_id()),$task['session_id'],$expires]);
+        $db->prepare('INSERT INTO portal_westy_ai_attempts(turn_id,sequence,tenant_id,client_id,scope_key,provider,model_name,catalog_version,ai_revision,credential_version,state,reserve_microusd,charged_microusd,created_at,usage_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+            ->execute([1,1,1,11,$scope['key'],$selected['provider'],$selected['model'],$catalog,4,1,$attemptState,$hold,$charged,$now,$receipt]);
+        $db->prepare('INSERT INTO portal_westy_budgets VALUES(1,11,?,?)')->execute([gmdate('Y-m'),$charged]);
+    };
+    $continued=0;$sawReceipt=false;
+    $resumeV2=static function(array $selected)use($db,$operation,$task,&$continued,&$sawReceipt):string{
+        $continued=0;$sawReceipt=false;
+        $provider=static function($chosen,$system,$input,$options,$emit,$alive)use(&$continued,&$sawReceipt):array{
+            $continued++;$sawReceipt=str_contains(json_encode($input,JSON_THROW_ON_ERROR),'waited-call');
+            $emit('Continued after the tool.');return ['ok'=>true,'tool_calls'=>[],'usage'=>null];
+        };
+        try{
+            \WestyAdmissionFixture\portal_westy_message($db,['desktop_renewal_proof'=>null],['action'=>'run_resume','operation'=>$operation,
+                'conversation'=>$task['conversation_id'],'sequence'=>1],$provider,aiResolver:static fn()=>$selected);
+            return 'returned';
+        }catch(\WestyAdmissionFixture\ReachedRunner){return 'admitted';}
+        catch(PortalWestyException $error){return $error->reason;}
+    };
+    $ledger=static fn():array=>['run'=>$db->query('SELECT state FROM portal_westy_tool_runs')->fetchColumn(),
+        'turn'=>$db->query('SELECT state FROM portal_westy_turns')->fetchColumn(),
+        'attempts'=>$db->query('SELECT sequence,state,reserve_microusd FROM portal_westy_ai_attempts ORDER BY sequence')->fetchAll(),
+        'budget'=>(int)$db->query('SELECT charged_microusd FROM portal_westy_budgets')->fetchColumn()];
+    $cases=[
+        'a subscription attempt with no reported usage'=>[$plan,['ok'=>true,'waiting'=>true,'usage'=>null,'cost_micro_usd'=>null,'rounds'=>$round(null,null)],'subscription'],
+        'an unknown-rate attempt'=>[$unpriced,['ok'=>true,'waiting'=>true,'usage'=>null,'cost_micro_usd'=>null,'rounds'=>$round($usage,null)],'reservation'],
+        'an xAI attempt above its estimated hold'=>[$grok,['ok'=>true,'waiting'=>true,'usage'=>$heavy,'cost_micro_usd'=>westy_tenant_ai_cost($grok,$heavy),
+            'rounds'=>$round($heavy,westy_tenant_ai_cost($grok,$heavy))],'estimate_exceeded'],
+    ];
+    foreach($cases as $label=>[$selected,$first,$settledAs]){
+        $hold=$holdOf($selected);$receipt=$stored($selected,$first);
+        check((json_decode($receipt,true)['settled']??null)===$settledAs&&json_decode($receipt,true)['known']===false,'the final accounting settles '.$label);
+        $seed($selected,'complete',$receipt);
+        $outcome=$resumeV2($selected);$after=$ledger();
+        check($outcome==='admitted'&&$continued===1&&$sawReceipt&&($GLOBALS['admissionResult']['ok']??false)===true,'the reply continues after '.$label.', with the tool receipt it waited for');
+        check($after['run']==='running'&&$after['turn']==='pending'&&count($after['attempts'])===2&&(int)$after['attempts'][1]['sequence']===2
+            &&$after['attempts'][1]['state']==='pending'&&(int)$after['attempts'][1]['reserve_microusd']===$hold&&$after['budget']===2*$hold,
+            'the continuation is a new reserved attempt of the same turn after '.$label);
+        // The same attempt, not completed: a lost reply, a timeout or an interruption ends the run without a reply.
+        foreach(['a lost reply'=>'provider_unavailable','an interruption'=>'interrupted'] as $how=>$reason){
+            $failed=['ok'=>false,'reason'=>$reason,'usage'=>null,'cost_micro_usd'=>null,'rounds'=>$reason==='interrupted'?[]:$round(null,null,false)];
+            $unsettled=$stored($selected,$failed);
+            check(!array_key_exists('settled',json_decode($unsettled,true)),'the final accounting never settles '.$label.' that ended in '.$how);
+            // As the accounting leaves it (unavailable), and even if its record were somehow marked complete.
+            foreach(['unavailable','complete'] as $recorded){
+                $seed($selected,$recorded,$unsettled);$before=$ledger();
+                check($resumeV2($selected)==='conversation_changed'&&$continued===0&&$ledger()===$before,
+                    'nothing continues, is reserved or is sent after '.$label.' that ended in '.$how.' (recorded '.$recorded.')');
+            }
+        }
+        // A settled receipt alone is not enough: the attempt must be complete and charged exactly its hold.
+        $seed($selected,'unavailable',$receipt);$before=$ledger();
+        check($resumeV2($selected)==='conversation_changed'&&$continued===0&&$ledger()===$before,'a settled receipt on an attempt that is not complete continues nothing: '.$label);
+        $seed($selected,'complete',$receipt,$hold+1);$before=$ledger();
+        check($resumeV2($selected)==='conversation_changed'&&$continued===0&&$ledger()===$before,'a settled receipt that disagrees with the charge continues nothing: '.$label);
+    }
+    // Version 1 keeps its one rule: a known cost. A settlement mark on a version 1 attempt means nothing.
+    $seed($selection,'complete',json_encode(['known'=>false,'rounds'=>$round(null,null),'settled'=>'reservation']),null,'2026-10-04.1');$before=$ledger();
+    check($resumeV2($selection)==='conversation_changed'&&$continued===0&&$ledger()===$before,'a version 1 attempt with an unknown cost is still never continued');
+    $seed($selection,'complete',json_encode(['known'=>false,'rounds'=>$round(null,null),'settled'=>'reservation']),null,'answer-v2');$before=$ledger();
+    check($resumeV2($selection)==='conversation_changed'&&$continued===0&&$ledger()===$before,'whatever catalog its record names');
+    $seed($selection,'complete',json_encode(['known'=>true,'rounds'=>$round($usage,3)]),3,'2026-10-04.1');
+    check($resumeV2($selection)==='admitted'&&$continued===1,'a version 1 attempt with a known cost continues as before');
+
+    // Computer assistance needs screenshots. The Grok and Gemini command-line clients take none, so a subscription
+    // to either is offered the other tools only, even when its signed model description lists images.
+    $GLOBALS['service']=static fn($serviceContext,$action,$input):array=>$state;
+    $computerTools=static function(array $selected,?string &$availability=null)use($pdo,$context):array{
+        $names=array_column(portal_westy_ai_tools($pdo,$context,$selected,$availability),'name');
+        check(in_array('exec_command',$names,true),'the other tools are offered whatever the route');
+        return array_values(array_filter($names,static fn(string $name):bool=>str_starts_with($name,'desktop_')||str_starts_with($name,'cua_')));
+    };
+    $seeing=['capabilities'=>['text','structured','tools','image']];
+    foreach(['openai'=>true,'anthropic'=>true,'xai'=>false,'google'=>false] as $lab=>$takesImages){
+        $offered=$computerTools($v2Selection($lab,'subscription',$v2Info($seeing)),$availability);
+        check($takesImages?in_array('desktop_windows',$offered,true)&&$availability==='available_v2':$offered===[]&&$availability==='unsupported_model',
+            'computer assistance on a '.$lab.' subscription follows what its lab client can take');
+    }
+    foreach(['xai','google'] as $lab)check(in_array('desktop_windows',$computerTools($v2Selection($lab,'api_key',$v2Info($seeing+$priced))),true),
+        'a '.$lab.' API key with images is still offered computer assistance');
+    check(in_array('desktop_windows',$computerTools($selection),true),'and so is a version 1 selection');
+    unset($GLOBALS['admissionSettings']);
     unset($GLOBALS['admissionScope'],$GLOBALS['admissionConfig'],$_SESSION['desktop_companion_session']);
 }finally{ini_set('error_log',$oldLog);unlink($log);}
 echo "PASS $checks desktop continuation assertions (synthetic boundaries only)\n";
