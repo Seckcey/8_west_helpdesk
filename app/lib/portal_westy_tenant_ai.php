@@ -76,6 +76,24 @@ function portal_westy_ai_display(array $resolved):?array
     return ['model'=>$info['label'],'effort'=>$effort];
 }
 
+/** What a portal customer's browser is told about the MSP's AI connection: exactly the fields it was told before
+ * version 2 answers existed. How the MSP pays for its AI (`auth`) is the MSP's own business and is never sent to a
+ * customer. The model's name reaches the page through `ai_model` only. */
+function portal_westy_ai_public_status(array $resolved):array
+{
+    return array_intersect_key(westy_tenant_ai_public_status($resolved),array_flip(['status','provider','model','effort',
+        'revision','credential_version','role','role_source','role_overrides']));
+}
+
+/** Whether a screenshot can reach the selected model on its route. The Grok and Gemini command-line clients take no
+ * image (Runner API R9), so a subscription to either is never offered computer assistance, whatever its signed model
+ * description lists. Every API-key route, and so every version 1 selection, is decided by its capabilities alone. */
+function portal_westy_ai_takes_images(array $selection,array $capabilities):bool
+{
+    return in_array('image',$capabilities,true)
+        && !(westy_tenant_ai_auth($selection)==='subscription' && in_array($selection['provider']??null,['xai','google'],true));
+}
+
 /** An authority read that failed (an exception, or the client's "unavailable" for an unanswered,
  * unsigned or malformed reply) is read once more, 300 ms later. Null when neither read answered.
  * Only an answer can show a change, and a changed answer is final at once. */
@@ -160,7 +178,7 @@ function portal_westy_ai_tools(PDO $pdo,array $context, array $selection,?string
     if($general&&portal_westy_tools_enabled()&&isset($context['tool_run']))array_push($tools,...portal_westy_recovery_definitions());
     $desktopAvailability='unsupported_model';
     // Computer assistance is our typed functions plus screenshots, so it needs both tools and images.
-    if(in_array('image',$capabilities,true)){
+    if(portal_westy_ai_takes_images($selection,$capabilities)){
         $desktopAvailability='adapter_unavailable';
         if(function_exists('portal_westy_desktop_definitions')){
             $desktopAvailability=null;
@@ -594,9 +612,73 @@ function portal_westy_ai_attempt(PDO $pdo,int $turnId,array $scope,array $select
     return (int)$pdo->lastInsertId();
 }
 
-/** Finish only the immutable reserved attempt. Stop, erasure and revoked access never regain authority. */
+/** How the hold of a version 2 attempt relates to its real cost, decided once at admission from the signed selection
+ * the hold was computed from. Null for a version 1 selection and the internal legacy path (neither carries
+ * model_info) and for a version 2 API-key model whose hold is a true bound: those keep the original rule, under
+ * which only a known cost within the hold is final.
+ *  - `subscription`: the signed auth mode is a subscription. Nothing is charged per token and the hold is 0.
+ *  - `unknown_rates`: an API key with no usable price. Its cost can never be computed; the hold, at the SDK's
+ *    ceiling rates, is the charge.
+ *  - `xai_estimate`: an xAI API key with known rates. Its hold includes an allowance for reasoning that xAI may
+ *    bill beyond the output limit, so the hold is an estimate and a correctly computed cost can be above it. */
+function portal_westy_ai_settlement(array $selection):?string
+{
+    if(!array_key_exists('model_info',$selection))return null;
+    try{
+        $selected=westy_tenant_ai_selected($selection);
+        if($selected['auth']==='subscription')return 'subscription';
+        if($selected['model_info']['rates']===null)return 'unknown_rates';
+        // The SDK names why a hold is an estimate. The reasons do not depend on the bounds asked about.
+        return in_array('xai_reasoning',westy_tenant_ai_reservation($selection,0,1)['estimate_reasons'],true)?'xai_estimate':null;
+    }catch(Throwable){return null;}
+}
+
+/** What a version 2 attempt adds to its stored receipt; [] for version 1 and whenever the original rule decides.
+ * An attempt COMPLETED when its run returned ok and every model round in it has a reply the adapter accepted. A
+ * lost reply, a timeout, an interruption, a refusal or a changed connection is not a completed attempt and is
+ * never settled here. A completed attempt whose cost is not known within its hold is SETTLED, its charge final:
+ *  - `subscription`: at 0, whether or not the lab's client reported usage. The hold must be 0.
+ *  - `reservation`: an unknown-rate model, at its hold, which is what it is charged. No cost was computed.
+ *  - `estimate_exceeded`: an xAI estimate hold that the computed cost went above, at the hold, with the amount
+ *    left unrecorded in `under_recorded_microusd`.
+ * An xAI attempt that ended some other way after a cost above its hold was computed is not settled, but the
+ * under-recorded amount is still written. */
+function portal_westy_ai_settle(?string $settlement,array $result,bool $known,int $reserve):array
+{
+    if($settlement===null || $known)return [];
+    $usage=$result['usage']??null;$cost=$result['cost_micro_usd']??null;$rounds=$result['rounds']??null;
+    $completed=($result['ok']??false)===true && is_array($rounds) && $rounds!==[];
+    if($completed)foreach($rounds as $round)if(!is_array($round) || ($round['ok']??false)!==true)$completed=false;
+    if($settlement==='subscription')return $completed && $reserve===0?['settled'=>'subscription']:[];
+    if($settlement==='unknown_rates')return $completed && $cost===null?['settled'=>'reservation']:[];
+    if($settlement!=='xai_estimate' || !is_array($usage) || !is_int($cost) || $cost<=$reserve)return [];
+    foreach(['input','cached_input','cache_write','cache_write_1h','output'] as $field)
+        if(!is_int($usage[$field]??null) || $usage[$field]<0)return [];
+    return ($completed?['settled'=>'estimate_exceeded']:[])+['under_recorded_microusd'=>$cost-$reserve];
+}
+
+/** Whether a turn may continue from its newest attempt. The original rule, and the only one for a version 1
+ * selection: that attempt's cost is known within its hold. A turn is not continued, and nothing more is reserved
+ * against it, while what its last attempt cost is uncertain. For a version 2 selection a completed attempt that was
+ * settled (see portal_westy_ai_settle) is equally final, provided the selection still settles the same way and the
+ * attempt was charged exactly its hold. The caller has already required the attempt to be `complete`. */
+function portal_westy_ai_resumable(mixed $receipt,array $attempt,array $selection):bool
+{
+    if(!is_array($receipt))return false;
+    if(($receipt['known']??false)===true)return true;
+    if(!array_key_exists('model_info',$selection) || ($attempt['catalog_version']??null)!=='answer-v2'
+        || !is_numeric($attempt['reserve_microusd']??null) || !is_numeric($attempt['charged_microusd']??null)
+        || (int)$attempt['charged_microusd']!==(int)$attempt['reserve_microusd'])return false;
+    $expected=['subscription'=>'subscription','unknown_rates'=>'reservation','xai_estimate'=>'estimate_exceeded']
+        [portal_westy_ai_settlement($selection)??'']??null;
+    return $expected!==null && ($receipt['settled']??null)===$expected
+        && ($expected!=='subscription' || (int)$attempt['reserve_microusd']===0);
+}
+
+/** Finish only the immutable reserved attempt. Stop, erasure and revoked access never regain authority.
+ * $settlement is portal_westy_ai_settlement() of the selection the attempt was reserved for: null for version 1. */
 function portal_westy_ai_finish(PDO $pdo,array $scope,int $turnId,int $attemptId,string $conversation,
-    string $month,array $result,bool|callable $authorized):bool
+    string $month,array $result,bool|callable $authorized,?string $settlement=null):bool
 {
     $pdo->beginTransaction();
     try {
@@ -624,7 +706,8 @@ function portal_westy_ai_finish(PDO $pdo,array $scope,int $turnId,int $attemptId
             && strtotime($turn['expires_at'].' UTC')>time();
         $available=$deliver && ($result['ok']??false)===true;
         $q=$pdo->prepare("UPDATE portal_westy_ai_attempts SET state=?,charged_microusd=?,usage_json=?,finished_at=? WHERE id=? AND state='pending'");
-        $receipt=['known'=>$known,'rounds'=>$result['rounds']??[]];
+        // A version 2 attempt also records how it was settled; the charge above is not changed by it.
+        $receipt=['known'=>$known,'rounds'=>$result['rounds']??[]]+portal_westy_ai_settle($settlement,$result,$known,$reserve);
         if($deliver && !empty($result['help_searches']))$receipt['help_searches']=$result['help_searches'];
         $q->execute([$available?'complete':'unavailable',$charge,json_encode($receipt,JSON_THROW_ON_ERROR),gmdate('Y-m-d H:i:s'),$attemptId]);
         $input=$known?array_sum(array_intersect_key($usage,array_flip(['input','cached_input','cache_write','cache_write_1h']))):null;

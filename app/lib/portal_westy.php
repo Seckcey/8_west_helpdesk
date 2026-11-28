@@ -88,7 +88,7 @@ function portal_westy_state(PDO $pdo, array $context, ?string $conversation = nu
     $ai=$enabled && $c['ai_enabled']?portal_westy_ai_snapshot($pdo,$context,null,'status',$aiResolver):['status'=>'disabled'];
     $state=['enabled'=>$enabled,'ai_available'=>$enabled && $c['ai_enabled']
             && (portal_westy_ai_runnable($ai) || (($ai['status']??'')==='internal_legacy' && trim($c['api_key'])!=='')),
-        'ai_status'=>westy_tenant_ai_public_status($ai),'ai_model'=>null,
+        'ai_status'=>portal_westy_ai_public_status($ai),'ai_model'=>null,
         'retention_days'=>$c['retention_days'],'can_write'=>portal_role_can_write_tickets($s['role']),
         'conversation'=>null,'turns'=>[],'draft'=>null,'conversations'=>[],'tools_enabled'=>portal_westy_tools_enabled()];
     if($state['ai_available'])$state['ai_model']=portal_westy_ai_display($ai);
@@ -237,10 +237,12 @@ function portal_westy_message(PDO $pdo,array $context,array $request,?callable $
             }
             $q=$pdo->prepare('SELECT * FROM portal_westy_ai_attempts WHERE turn_id=? ORDER BY sequence DESC LIMIT 1'.portal_westy_lock($pdo));$q->execute([$resumeTurn['id']]);$last=$q->fetch();
             $priorUsage=json_decode((string)($last['usage_json']??''),true);
+            // The last attempt must be final: a known cost, or for a version 2 selection a completed attempt that
+            // was settled. An attempt that did not complete is never continued.
             if(!$existing || $existing['state']!=='complete' || !$last || $last['state']!=='complete'
                 || (int)$last['ai_revision']!==$aiSelection['revision'] || (int)$last['credential_version']!==$aiSelection['credential_version']
                 || $last['provider']!==$aiSelection['provider'] || $last['model_name']!==$aiSelection['model']
-                || ($priorUsage['known']??false)!==true)throw new PortalWestyException('conversation_changed');
+                || !portal_westy_ai_resumable($priorUsage,$last,$aiSelection))throw new PortalWestyException('conversation_changed');
             // Older fallback flags also included rounds where the tools were temporarily withheld.
             foreach(['tool','reference_only'] as $source){
                 $allNone=$priorUsage['help_searches'][$source]??null;
@@ -306,6 +308,8 @@ function portal_westy_message(PDO $pdo,array $context,array $request,?callable $
             ?$aiBounds['output']:portal_westy_ai_output_allowance($aiSelection,$remaining);
         if ($maxOutput===null) throw new PortalWestyException('cost_limit',429);
         $reserve=westy_tenant_ai_reserve($aiSelection,$aiBounds['input'],$maxOutput,5);
+        // How this hold relates to the real cost (version 2 only; null for version 1), for the final accounting.
+        $settlement=portal_westy_ai_settlement($aiSelection);
         $q=$pdo->prepare('SELECT COUNT(*) FROM portal_westy_ai_attempts WHERE tenant_id=? AND client_id=? AND created_at>=?');$q->execute([$s['tenant'],$s['client'],gmdate('Y-m-d 00:00:00')]);
         if ((int)$q->fetchColumn()>=$c['daily_limit']) throw new PortalWestyException('daily_limit',429);
         $q=$pdo->prepare('UPDATE portal_westy_budgets SET charged_microusd=charged_microusd+? WHERE tenant_id=? AND client_id=? AND month_key=?');$q->execute([$reserve,$s['tenant'],$s['client'],$month]);
@@ -408,7 +412,7 @@ function portal_westy_message(PDO $pdo,array $context,array $request,?callable $
         return $authorized=true;
     };
     try{
-        $delivered=portal_westy_ai_finish($pdo,$s,$turnId,$attemptId,$account['conversation_key'],$month,$result,$deliveryAuthority);
+        $delivered=portal_westy_ai_finish($pdo,$s,$turnId,$attemptId,$account['conversation_key'],$month,$result,$deliveryAuthority,$settlement);
     }catch(Throwable $finishError){
         // A failed accounting transaction is still a failed task. Release only
         // its already bound control, without retrying inference or input and
