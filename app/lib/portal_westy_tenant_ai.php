@@ -42,18 +42,56 @@ function portal_westy_ai_selection(array $resolved,array $config):array
             'api_key'=>$config['api_key']??'']+westy_tenant_ai_selection('openai','gpt-6.1-sol','medium');
     }
     if(($resolved['status']??'')!=='active')throw new PortalWestyException('ai_unavailable',503);
+    // A version 2 answer may name any model its lab lists. The portal's turn and attempt records hold 64 characters.
+    if(strlen((string)($resolved['model']??''))>64)throw new PortalWestyException('ai_unavailable',503);
     return $resolved;
 }
 
-/** Catalog names of the model and effort the next reply will use; read-only, never a choice. */
+/** Whether the portal can run the resolved MSP selection now. A subscription needs this host's own runner
+ * settings: without them it needs setup, and nothing falls back to another provider or key. */
+function portal_westy_ai_runnable(array $resolved):bool
+{
+    return strlen((string)($resolved['model']??''))<=64 && safeharbor_tenant_ai_ready($resolved);
+}
+
+/** The portal's per-round bounds, cut to the selected model's own limits (a version 2 model may allow less). */
+function portal_westy_ai_bounds(array $selection):array
+{
+    $limits=westy_tenant_ai_limits($selection);
+    return ['input'=>min(PORTAL_WESTY_AI_MAX_INPUT,$limits['max_input_tokens']),'output'=>min(PORTAL_WESTY_AI_MAX_OUTPUT,$limits['max_output_tokens'])];
+}
+
+/** Names of the model and effort the next reply will use; read-only, never a choice. A version 1 selection is
+ * named from the frozen catalog, a version 2 selection by the label in its signed answer. */
 function portal_westy_ai_display(array $resolved):?array
 {
     if(!in_array($resolved['status']??'',['active','internal_legacy'],true))return null;
-    $selection=portal_westy_ai_selection($resolved,[]);
-    $entry=westy_tenant_ai_catalog()[$selection['provider']??'']['models'][$selection['model']??'']??null;
-    if(!is_array($entry))return null;
+    try{
+        $selection=portal_westy_ai_selection($resolved,[]);
+        $info=westy_tenant_ai_selected($selection)['model_info'];
+    }catch(Throwable){return null;}
     $effort=['low'=>'Low','medium'=>'Medium','high'=>'High','xhigh'=>'Extra high','max'=>'Max'][$selection['effort']??'']??null;
-    return ['model'=>$entry['label'],'effort'=>$effort];
+    // A version 2 model may have an effort this list does not know; it is shown as the lab spells it.
+    if($effort===null && array_key_exists('model_info',$selection) && ($selection['effort']??'')!=='')$effort=ucfirst($selection['effort']);
+    return ['model'=>$info['label'],'effort'=>$effort];
+}
+
+/** What a portal customer's browser is told about the MSP's AI connection: exactly the fields it was told before
+ * version 2 answers existed. How the MSP pays for its AI (`auth`) is the MSP's own business and is never sent to a
+ * customer. The model's name reaches the page through `ai_model` only. */
+function portal_westy_ai_public_status(array $resolved):array
+{
+    return array_intersect_key(westy_tenant_ai_public_status($resolved),array_flip(['status','provider','model','effort',
+        'revision','credential_version','role','role_source','role_overrides']));
+}
+
+/** Whether a screenshot can reach the selected model on its route. The Grok and Gemini command-line clients take no
+ * image (Runner API R9), so a subscription to either is never offered computer assistance, whatever its signed model
+ * description lists. Every API-key route, and so every version 1 selection, is decided by its capabilities alone. */
+function portal_westy_ai_takes_images(array $selection,array $capabilities):bool
+{
+    return in_array('image',$capabilities,true)
+        && !(westy_tenant_ai_auth($selection)==='subscription' && in_array($selection['provider']??null,['xai','google'],true));
 }
 
 /** An authority read that failed (an exception, or the client's "unavailable" for an unanswered,
@@ -71,7 +109,8 @@ function portal_westy_ai_read_twice(callable $read):?array
 
 function portal_westy_ai_same_selection(array $before,array $after):bool
 {
-    foreach(['status','revision','app','local_tenant_key','tenant_id','tenant_slug','provider','model','effort','catalog','credential_version'] as $field)
+    // `auth` (API key or subscription) exists only in a version 2 answer; both sides lack it in version 1.
+    foreach(['status','revision','app','local_tenant_key','tenant_id','tenant_slug','provider','auth','model','effort','catalog','credential_version'] as $field)
         if(($before[$field]??null)!==($after[$field]??null))return false;
     return true;
 }
@@ -124,10 +163,12 @@ function portal_westy_ai_tools(PDO $pdo,array $context, array $selection,?string
     $desktopAvailability='tool_limit';
     $referenceOnly=false;
     if((int)($context['tool_run']['sequence']??0)>=($general?20:5))return [];
-    $model=westy_tenant_ai_catalog()[$selection['provider']??'']['models'][$selection['model']??'']??[];
-    if(!in_array('tools',$model['capabilities']??[],true)){
+    // What the selected model can do on the route it is reached by: the frozen catalog for a version 1
+    // selection, the signed model description cut to the adapter (or the runner) for version 2.
+    try{$capabilities=westy_tenant_ai_route($selection)['capabilities'];}catch(Throwable){$capabilities=null;}
+    if(!in_array('tools',$capabilities??[],true)){
         $desktopAvailability='unsupported_model';
-        $referenceOnly=isset($model['capabilities']);
+        $referenceOnly=$capabilities!==null;
         return [];
     }
     $tools=[];
@@ -136,7 +177,8 @@ function portal_westy_ai_tools(PDO $pdo,array $context, array $selection,?string
     if(portal_westy_tools_enabled()&&isset($context['tool_run']))array_push($tools,...($general?portal_westy_terminal_definitions():portal_westy_shell_definitions()));
     if($general&&portal_westy_tools_enabled()&&isset($context['tool_run']))array_push($tools,...portal_westy_recovery_definitions());
     $desktopAvailability='unsupported_model';
-    if(($model['computer_use']['typed_functions_with_images']??false)===true){
+    // Computer assistance is our typed functions plus screenshots, so it needs both tools and images.
+    if(portal_westy_ai_takes_images($selection,$capabilities)){
         $desktopAvailability='adapter_unavailable';
         if(function_exists('portal_westy_desktop_definitions')){
             $desktopAvailability=null;
@@ -145,7 +187,26 @@ function portal_westy_ai_tools(PDO $pdo,array $context, array $selection,?string
     }
     if(function_exists('portal_westy_help_definitions')&&function_exists('portal_westy_help_enabled')&&portal_westy_help_enabled())
         array_push($tools,...portal_westy_help_definitions());
+    if(westy_tenant_ai_auth($selection)==='subscription')foreach($tools as &$tool)$tool['input_schema']=portal_westy_ai_runner_schema($tool['input_schema']);
+    unset($tool);
     return $tools;
+}
+
+/** The subscription runner checks tool arguments itself and refuses a schema that uses a keyword it cannot
+ * enforce; `pattern` is one. Each value these schemas describe with it (a process or observation id) is checked
+ * again by this host or by the device service before use, so the keyword is left out of the copy sent on a
+ * subscription turn. A property that is merely named "pattern" is kept. API-key turns send the schemas unchanged. */
+function portal_westy_ai_runner_schema(mixed $schema):mixed
+{
+    if(!is_array($schema))return $schema;
+    if(is_string($schema['pattern']??null))unset($schema['pattern']);
+    foreach(['properties','$defs','definitions'] as $map)if(is_array($schema[$map]??null))
+        foreach($schema[$map] as $name=>$child)$schema[$map][$name]=portal_westy_ai_runner_schema($child);
+    foreach(['items','additionalProperties','not','if','then','else'] as $key)
+        if(is_array($schema[$key]??null))$schema[$key]=portal_westy_ai_runner_schema($schema[$key]);
+    foreach(['anyOf','allOf','oneOf','prefixItems'] as $list)if(is_array($schema[$list]??null))
+        foreach($schema[$list] as $index=>$child)$schema[$list][$index]=portal_westy_ai_runner_schema($child);
+    return $schema;
 }
 
 /** One content-free record at the actual provider boundary, never a tool result. */
@@ -180,8 +241,11 @@ function portal_westy_desktop_context(PDO $pdo,array $context,string $conversati
  * 1,200 tokens is the floor, so an expensive model is never refused sooner than before. */
 function portal_westy_ai_output_allowance(array $selection,int $remaining):?int
 {
-    foreach([PORTAL_WESTY_AI_MAX_OUTPUT,4000,2000,1200] as $tokens)
-        if(westy_tenant_ai_reserve($selection,PORTAL_WESTY_AI_MAX_INPUT,$tokens,5)<=$remaining)return $tokens;
+    $bounds=portal_westy_ai_bounds($selection);
+    foreach([PORTAL_WESTY_AI_MAX_OUTPUT,4000,2000,1200] as $tokens){
+        $tokens=min($tokens,$bounds['output']);
+        if(westy_tenant_ai_reserve($selection,$bounds['input'],$tokens,5)<=$remaining)return $tokens;
+    }
     return null;
 }
 
@@ -294,6 +358,8 @@ function portal_westy_ai_run(PDO $pdo,array $context,array $snapshot,array $mess
                 $tools=array_values(array_filter($tools,static fn(array $tool):bool=>!in_array($tool['name'],PORTAL_WESTY_HELP_TOOLS,true)));
             }
             $options=['max_output_tokens'=>$maxOutput,'max_input_tokens'=>PORTAL_WESTY_AI_MAX_INPUT,'tools'=>$tools];
+            // A subscription turn goes to the runner this host has configured; with none the SDK reports needs_setup.
+            if(westy_tenant_ai_auth($selection)==='subscription')$options['runner']=safeharbor_tenant_ai_runner();
             $recoveryKey=$round===0?portal_westy_desktop_recovery_key($context,$operation,$partial,$tools,$desktopAvailability):null;
             $deferredText='';
             $buffer=new PortalWestyTextBuffer(static function(string $text)use($output,$alive,$recoveryKey,&$deferredText):void{
@@ -338,6 +404,9 @@ function portal_westy_ai_run(PDO $pdo,array $context,array $snapshot,array $mess
                 $buffer->discard();
                 $reason=is_string($result['reason']??null)?$result['reason']:'provider_unavailable';
                 portal_westy_ai_failure_diagnostic($operation,$sequence,$round+1,$reason,null,null,$result);
+                // The line above names a subscription that needs setup, for staff. How the MSP connects its AI
+                // is not a customer's business: the reply and its stored reason say only that Westy is unavailable.
+                if($reason==='needs_setup' && westy_tenant_ai_auth($selection)==='subscription')$reason='ai_unavailable';
                 return ['ok'=>false,'reason'=>$reason,
                     'usage'=>$known?$usage:null,'cost_micro_usd'=>$known?$cost:null,'rounds'=>$receipts];
             }
@@ -541,13 +610,79 @@ function portal_westy_ai_attempt(PDO $pdo,int $turnId,array $scope,array $select
     if($sequence>(portal_westy_terminal_installed($pdo)?21:6))throw new PortalWestyException('tool_limit');
     $q=$pdo->prepare("INSERT INTO portal_westy_ai_attempts(turn_id,sequence,tenant_id,client_id,scope_key,provider,model_name,catalog_version,ai_revision,credential_version,desktop_task_id,request_fingerprint,state,reserve_microusd,charged_microusd,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)");
     $q->execute([$turnId,$sequence,$scope['tenant'],$scope['client'],$scope['key'],$selection['provider'],$selection['model'],
-        $selection['catalog'],$selection['revision'],$selection['credential_version'],$desktopTask,$fingerprint,$reserve,$reserve,gmdate('Y-m-d H:i:s')]);
+        // A version 2 answer has no catalog: its model description came in the signed answer itself.
+        $selection['catalog']??'answer-v2',$selection['revision'],$selection['credential_version'],$desktopTask,$fingerprint,$reserve,$reserve,gmdate('Y-m-d H:i:s')]);
     return (int)$pdo->lastInsertId();
 }
 
-/** Finish only the immutable reserved attempt. Stop, erasure and revoked access never regain authority. */
+/** How the hold of a version 2 attempt relates to its real cost, decided once at admission from the signed selection
+ * the hold was computed from. Null for a version 1 selection and the internal legacy path (neither carries
+ * model_info) and for a version 2 API-key model whose hold is a true bound: those keep the original rule, under
+ * which only a known cost within the hold is final.
+ *  - `subscription`: the signed auth mode is a subscription. Nothing is charged per token and the hold is 0.
+ *  - `unknown_rates`: an API key with no usable price. Its cost can never be computed; the hold, at the SDK's
+ *    ceiling rates, is the charge.
+ *  - `xai_estimate`: an xAI API key with known rates. Its hold includes an allowance for reasoning that xAI may
+ *    bill beyond the output limit, so the hold is an estimate and a correctly computed cost can be above it. */
+function portal_westy_ai_settlement(array $selection):?string
+{
+    if(!array_key_exists('model_info',$selection))return null;
+    try{
+        $selected=westy_tenant_ai_selected($selection);
+        if($selected['auth']==='subscription')return 'subscription';
+        if($selected['model_info']['rates']===null)return 'unknown_rates';
+        // The SDK names why a hold is an estimate. The reasons do not depend on the bounds asked about.
+        return in_array('xai_reasoning',westy_tenant_ai_reservation($selection,0,1)['estimate_reasons'],true)?'xai_estimate':null;
+    }catch(Throwable){return null;}
+}
+
+/** What a version 2 attempt adds to its stored receipt; [] for version 1 and whenever the original rule decides.
+ * An attempt COMPLETED when its run returned ok and every model round in it has a reply the adapter accepted. A
+ * lost reply, a timeout, an interruption, a refusal or a changed connection is not a completed attempt and is
+ * never settled here. A completed attempt whose cost is not known within its hold is SETTLED, its charge final:
+ *  - `subscription`: at 0, whether or not the lab's client reported usage. The hold must be 0.
+ *  - `reservation`: an unknown-rate model, at its hold, which is what it is charged. No cost was computed.
+ *  - `estimate_exceeded`: an xAI estimate hold that the computed cost went above, at the hold, with the amount
+ *    above it in `under_recorded_microusd`.
+ * An xAI attempt that ended some other way after a cost above its hold was computed is not settled, but the
+ * under-recorded amount is still written. Wherever that amount is written, portal_westy_ai_finish also adds it to
+ * the month's budget: only the attempt and the turn are recorded at the hold. */
+function portal_westy_ai_settle(?string $settlement,array $result,bool $known,int $reserve):array
+{
+    if($settlement===null || $known)return [];
+    $usage=$result['usage']??null;$cost=$result['cost_micro_usd']??null;$rounds=$result['rounds']??null;
+    $completed=($result['ok']??false)===true && is_array($rounds) && $rounds!==[];
+    if($completed)foreach($rounds as $round)if(!is_array($round) || ($round['ok']??false)!==true)$completed=false;
+    if($settlement==='subscription')return $completed && $reserve===0?['settled'=>'subscription']:[];
+    if($settlement==='unknown_rates')return $completed && $cost===null?['settled'=>'reservation']:[];
+    if($settlement!=='xai_estimate' || !is_array($usage) || !is_int($cost) || $cost<=$reserve)return [];
+    foreach(['input','cached_input','cache_write','cache_write_1h','output'] as $field)
+        if(!is_int($usage[$field]??null) || $usage[$field]<0)return [];
+    return ($completed?['settled'=>'estimate_exceeded']:[])+['under_recorded_microusd'=>$cost-$reserve];
+}
+
+/** Whether a turn may continue from its newest attempt. The original rule, and the only one for a version 1
+ * selection: that attempt's cost is known within its hold. A turn is not continued, and nothing more is reserved
+ * against it, while what its last attempt cost is uncertain. For a version 2 selection a completed attempt that was
+ * settled (see portal_westy_ai_settle) is equally final, provided the selection still settles the same way and the
+ * attempt was charged exactly its hold. The caller has already required the attempt to be `complete`. */
+function portal_westy_ai_resumable(mixed $receipt,array $attempt,array $selection):bool
+{
+    if(!is_array($receipt))return false;
+    if(($receipt['known']??false)===true)return true;
+    if(!array_key_exists('model_info',$selection) || ($attempt['catalog_version']??null)!=='answer-v2'
+        || !is_numeric($attempt['reserve_microusd']??null) || !is_numeric($attempt['charged_microusd']??null)
+        || (int)$attempt['charged_microusd']!==(int)$attempt['reserve_microusd'])return false;
+    $expected=['subscription'=>'subscription','unknown_rates'=>'reservation','xai_estimate'=>'estimate_exceeded']
+        [portal_westy_ai_settlement($selection)??'']??null;
+    return $expected!==null && ($receipt['settled']??null)===$expected
+        && ($expected!=='subscription' || (int)$attempt['reserve_microusd']===0);
+}
+
+/** Finish only the immutable reserved attempt. Stop, erasure and revoked access never regain authority.
+ * $settlement is portal_westy_ai_settlement() of the selection the attempt was reserved for: null for version 1. */
 function portal_westy_ai_finish(PDO $pdo,array $scope,int $turnId,int $attemptId,string $conversation,
-    string $month,array $result,bool|callable $authorized):bool
+    string $month,array $result,bool|callable $authorized,?string $settlement=null):bool
 {
     $pdo->beginTransaction();
     try {
@@ -575,7 +710,9 @@ function portal_westy_ai_finish(PDO $pdo,array $scope,int $turnId,int $attemptId
             && strtotime($turn['expires_at'].' UTC')>time();
         $available=$deliver && ($result['ok']??false)===true;
         $q=$pdo->prepare("UPDATE portal_westy_ai_attempts SET state=?,charged_microusd=?,usage_json=?,finished_at=? WHERE id=? AND state='pending'");
-        $receipt=['known'=>$known,'rounds'=>$result['rounds']??[]];
+        // A version 2 attempt also records how it was settled; the charge above is not changed by it.
+        $settled=portal_westy_ai_settle($settlement,$result,$known,$reserve);
+        $receipt=['known'=>$known,'rounds'=>$result['rounds']??[]]+$settled;
         if($deliver && !empty($result['help_searches']))$receipt['help_searches']=$result['help_searches'];
         $q->execute([$available?'complete':'unavailable',$charge,json_encode($receipt,JSON_THROW_ON_ERROR),gmdate('Y-m-d H:i:s'),$attemptId]);
         $input=$known?array_sum(array_intersect_key($usage,array_flip(['input','cached_input','cache_write','cache_write_1h']))):null;
@@ -603,6 +740,15 @@ function portal_westy_ai_finish(PDO $pdo,array $scope,int $turnId,int $attemptId
         if($refund>0){
             $q=$pdo->prepare('UPDATE portal_westy_budgets SET charged_microusd=charged_microusd-? WHERE tenant_id=? AND client_id=? AND month_key=? AND charged_microusd>=?');
             $q->execute([$refund,$scope['tenant'],$scope['client'],$month,$refund]);
+            if($q->rowCount()!==1)throw new LogicException('budget charge mismatch');
+        }
+        // A cost computed above an estimated hold. The attempt and the turn stay at the hold, which the
+        // database does not let a charge exceed. The month's budget carries the rest, in this transaction,
+        // so the next attempt is admitted against what was spent and not against the holds alone.
+        $excess=$settled['under_recorded_microusd']??0;
+        if($excess>0){
+            $q=$pdo->prepare('UPDATE portal_westy_budgets SET charged_microusd=charged_microusd+? WHERE tenant_id=? AND client_id=? AND month_key=?');
+            $q->execute([$excess,$scope['tenant'],$scope['client'],$month]);
             if($q->rowCount()!==1)throw new LogicException('budget charge mismatch');
         }
         $pdo->commit();

@@ -125,6 +125,13 @@ return [
     'tenant_ai' => [
         'enabled'=>false, 'service_secret'=>'',
         'internal_tenant_id'=>null, 'internal_local_tenant_key'=>null,
+        // Optional, absent by default. Only needed when an MSP connects an AI subscription (a ChatGPT,
+        // Claude, Grok or Google AI plan) instead of an API key: those turns go to the internal
+        // subscription runner. `app` is the name the runner knows Safeharbor by and `secret` is
+        // Safeharbor's own 64-hex runner secret (not the service secret above). Without this block a
+        // subscription selection reports that AI needs setup; it never falls back to another provider
+        // or to a house key.
+        // 'runner' => ['url'=>'unix:/run/8west-subscription-runner/runner.sock', 'app'=>'safeharbor', 'secret'=>''],
     ],
     'portal_westy' => [
         'enabled' => false,

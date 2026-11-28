@@ -87,8 +87,8 @@ function portal_westy_state(PDO $pdo, array $context, ?string $conversation = nu
     $enabled=$c['enabled'];
     $ai=$enabled && $c['ai_enabled']?portal_westy_ai_snapshot($pdo,$context,null,'status',$aiResolver):['status'=>'disabled'];
     $state=['enabled'=>$enabled,'ai_available'=>$enabled && $c['ai_enabled']
-            && (($ai['status']??'')==='active' || (($ai['status']??'')==='internal_legacy' && trim($c['api_key'])!=='')),
-        'ai_status'=>westy_tenant_ai_public_status($ai),'ai_model'=>null,
+            && (portal_westy_ai_runnable($ai) || (($ai['status']??'')==='internal_legacy' && trim($c['api_key'])!=='')),
+        'ai_status'=>portal_westy_ai_public_status($ai),'ai_model'=>null,
         'retention_days'=>$c['retention_days'],'can_write'=>portal_role_can_write_tickets($s['role']),
         'conversation'=>null,'turns'=>[],'draft'=>null,'conversations'=>[],'tools_enabled'=>portal_westy_tools_enabled()];
     if($state['ai_available'])$state['ai_model']=portal_westy_ai_display($ai);
@@ -206,6 +206,13 @@ function portal_westy_message(PDO $pdo,array $context,array $request,?callable $
     $aiSnapshot=portal_westy_ai_snapshot($pdo,$context,null,'status',$aiResolver);
     $aiSelection=portal_westy_ai_selection($aiSnapshot,$c);
     if($aiSnapshot['status']==='internal_legacy' && trim($c['api_key'])==='')throw new PortalWestyException('ai_unavailable',503);
+    // A subscription selection with no runner configured on this host: nothing is reserved, sent or substituted.
+    // The customer is told only that Westy is unavailable, as for any other missing connection; the log names
+    // needs_setup for staff (round 0: refused before any model round).
+    if($aiSnapshot['status']==='active' && !safeharbor_tenant_ai_ready($aiSnapshot)){
+        portal_westy_ai_failure_diagnostic($key,(int)($run['sequence']??0),0,'needs_setup');
+        throw new PortalWestyException('ai_unavailable',503);
+    }
     $text=$request['message'] ?? null;
     $selected=$request['device_reference']??null;
     if($selected!==null&&(!is_string($selected)||!preg_match('/^[1-9][0-9]{0,9}:[a-f0-9]{64}$/D',$selected)))throw new PortalWestyException('invalid_request',400);
@@ -235,10 +242,12 @@ function portal_westy_message(PDO $pdo,array $context,array $request,?callable $
             }
             $q=$pdo->prepare('SELECT * FROM portal_westy_ai_attempts WHERE turn_id=? ORDER BY sequence DESC LIMIT 1'.portal_westy_lock($pdo));$q->execute([$resumeTurn['id']]);$last=$q->fetch();
             $priorUsage=json_decode((string)($last['usage_json']??''),true);
+            // The last attempt must be final: a known cost, or for a version 2 selection a completed attempt that
+            // was settled. An attempt that did not complete is never continued.
             if(!$existing || $existing['state']!=='complete' || !$last || $last['state']!=='complete'
                 || (int)$last['ai_revision']!==$aiSelection['revision'] || (int)$last['credential_version']!==$aiSelection['credential_version']
                 || $last['provider']!==$aiSelection['provider'] || $last['model_name']!==$aiSelection['model']
-                || ($priorUsage['known']??false)!==true)throw new PortalWestyException('conversation_changed');
+                || !portal_westy_ai_resumable($priorUsage,$last,$aiSelection))throw new PortalWestyException('conversation_changed');
             // Older fallback flags also included rounds where the tools were temporarily withheld.
             foreach(['tool','reference_only'] as $source){
                 $allNone=$priorUsage['help_searches'][$source]??null;
@@ -297,9 +306,15 @@ function portal_westy_message(PDO $pdo,array $context,array $request,?callable $
         // An MSP that ticked No limit in 8 West ID has no monthly cap; the reservation
         // and charge are still recorded below.
         $remaining=$c['monthly_microusd']-(int)$q->fetchColumn();
-        $maxOutput=($aiSnapshot['spend_limit']??null)==='none'?PORTAL_WESTY_AI_MAX_OUTPUT:portal_westy_ai_output_allowance($aiSelection,$remaining);
+        // A subscription has no per-token charge, so its reservation is 0 and the monthly amount does not apply;
+        // the daily request limit below still does. A version 2 model's own limits can be below the portal's.
+        $aiBounds=portal_westy_ai_bounds($aiSelection);
+        $maxOutput=($aiSnapshot['spend_limit']??null)==='none'||westy_tenant_ai_auth($aiSelection)==='subscription'
+            ?$aiBounds['output']:portal_westy_ai_output_allowance($aiSelection,$remaining);
         if ($maxOutput===null) throw new PortalWestyException('cost_limit',429);
-        $reserve=westy_tenant_ai_reserve($aiSelection,PORTAL_WESTY_AI_MAX_INPUT,$maxOutput,5);
+        $reserve=westy_tenant_ai_reserve($aiSelection,$aiBounds['input'],$maxOutput,5);
+        // How this hold relates to the real cost (version 2 only; null for version 1), for the final accounting.
+        $settlement=portal_westy_ai_settlement($aiSelection);
         $q=$pdo->prepare('SELECT COUNT(*) FROM portal_westy_ai_attempts WHERE tenant_id=? AND client_id=? AND created_at>=?');$q->execute([$s['tenant'],$s['client'],gmdate('Y-m-d 00:00:00')]);
         if ((int)$q->fetchColumn()>=$c['daily_limit']) throw new PortalWestyException('daily_limit',429);
         $q=$pdo->prepare('UPDATE portal_westy_budgets SET charged_microusd=charged_microusd+? WHERE tenant_id=? AND client_id=? AND month_key=?');$q->execute([$reserve,$s['tenant'],$s['client'],$month]);
@@ -402,7 +417,7 @@ function portal_westy_message(PDO $pdo,array $context,array $request,?callable $
         return $authorized=true;
     };
     try{
-        $delivered=portal_westy_ai_finish($pdo,$s,$turnId,$attemptId,$account['conversation_key'],$month,$result,$deliveryAuthority);
+        $delivered=portal_westy_ai_finish($pdo,$s,$turnId,$attemptId,$account['conversation_key'],$month,$result,$deliveryAuthority,$settlement);
     }catch(Throwable $finishError){
         // A failed accounting transaction is still a failed task. Release only
         // its already bound control, without retrying inference or input and

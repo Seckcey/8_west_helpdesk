@@ -74,8 +74,14 @@ function portal_westy_run_replay(array $messages):string
     $cuaCalls=[];
     foreach($messages as $message)if(($message['role']??'')==='provider')foreach($message['output']??[] as $item){
         $item=is_object($item)?get_object_vars($item):$item;
-        $id=is_array($item)?($item['call_id']??$item['id']??null):null;
-        if(is_string($id)&&in_array($item['name']??null,['cua_window_state','cua_browser_state','cua_list_windows'],true))$cuaCalls[$id]=true;
+        if(!is_array($item))continue;
+        $id=$item['call_id']??$item['id']??null;$name=$item['name']??null;
+        if(array_key_exists('functionCall',$item)){
+            // A Gemini part names its call inside functionCall; its tool result carries the id the SDK gave it.
+            try{$call=westy_tenant_ai_gemini_call($item);}catch(Throwable){$call=null;}
+            $id=$call['id']??null;$name=$call['name']??null;
+        }
+        if(is_string($id)&&in_array($name,['cua_window_state','cua_browser_state','cua_list_windows'],true))$cuaCalls[$id]=true;
     }
     $newest=null;
     foreach($messages as $mi=>$message){
@@ -110,15 +116,37 @@ function portal_westy_run_replay(array $messages):string
                 $kept[$key]=$arguments[$key];
         return (object)$kept;
     };
+    // Each route stores a call in its own shape: OpenAI and xAI `function_call` (arguments as JSON text),
+    // Anthropic `tool_use` (input), the subscription runner `tool_call` (arguments as an object) and
+    // Gemini a part holding `functionCall` (args) with no name of its own. A computer-tool call whose
+    // arguments cannot be removed is never stored: the wait is refused and the reply ends instead.
+    $isCua=static fn(mixed $name):bool=>is_string($name)&&(str_starts_with($name,'cua_')||$name==='desktop_cua');
+    $refuse=static function(string $why):never{
+        error_log((string)json_encode(['event'=>'westy_replay_refused','why'=>$why]));
+        throw new PortalWestyException('run_unavailable');
+    };
     foreach($messages as $mi=>&$message){
         if(($message['role']??'')==='provider'){
             foreach($message['output']??[] as $index=>$item){
                 $item=is_object($item)?get_object_vars($item):$item;
-                if(!is_array($item)||!is_string($item['name']??null)
-                    ||(!str_starts_with($item['name'],'cua_')&&$item['name']!=='desktop_cua'))continue;
+                if(!is_array($item))continue;
+                if(array_key_exists('functionCall',$item)){
+                    try{$call=westy_tenant_ai_gemini_call($item);}catch(Throwable){$refuse('gemini_call_unreadable');}
+                    if($call===null||!$isCua($call['name']))continue;
+                    // Where Gemini sent no usable id, the SDK derives the call's id from its arguments, so
+                    // changing them would leave the stored tool result without its call.
+                    if($call['wire_id']===null||$call['id']!==$call['wire_id'])$refuse('gemini_call_without_id');
+                    // Only `args` changes: the id, the name, the thought signature and every other key stay.
+                    $function=is_object($item['functionCall'])?get_object_vars($item['functionCall']):$item['functionCall'];
+                    $function['args']=$target($function['args']??null);
+                    $item['functionCall']=$function;$message['output'][$index]=$item;
+                    continue;
+                }
+                if(!$isCua($item['name']??null))continue;
                 if(($item['type']??null)==='function_call')$item['arguments']=json_encode($target($item['arguments']??null),JSON_THROW_ON_ERROR);
                 elseif(($item['type']??null)==='tool_use')$item['input']=$target($item['input']??null);
-                else continue;
+                elseif(($item['type']??null)==='tool_call')$item['arguments']=$target($item['arguments']??null);
+                else $refuse('call_shape_unknown');
                 $message['output'][$index]=$item;
             }
             continue;

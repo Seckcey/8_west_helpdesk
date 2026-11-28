@@ -234,4 +234,101 @@ $badTransport=static function()use(&$badQueues):array{$badQueues++;throw new Run
 $badRequest=$newRequest();portal_westy_message($pdo,$a,$badRequest,$badProvider,static fn()=>$a,transport:$badTransport,aiResolver:$resolver);
 check($badCalls===5&&$badQueues===0&&portal_westy_run_find($pdo,$scope,$badRequest['operation'])['state']==='stopped','repeated validation failures stop at the bounded limit without endpoint work');
 
+
+// Version 2 answers: a tool that waits ends its attempt, and the reply continues from it once the receipt is in.
+// Three ordinary outcomes have no known cost within the hold: a subscription turn with no reported usage, an xAI
+// turn above its estimated hold, and an API-key model with no known rates. Each is settled and continues.
+// (A completed receipt cannot be edited here: the schema's trigger makes it immutable. The refusal of an attempt
+// that was not settled is exercised against the same admission code in portal_westy_desktop_continuation_test.php.)
+$settings['tenant_ai']['runner']=['url'=>'unix:/run/8west-subscription-runner/runner.sock','app'=>'safeharbor','secret'=>str_repeat('b',64)];
+$v2Info=static fn(array $over):array=>$over+['label'=>'Synthetic model','efforts'=>['low'],'default_effort'=>'low','max_input_tokens'=>2048,
+    'max_output_tokens'=>1000,'capabilities'=>['text','structured','tools'],'rates'=>null,'rates_basis'=>'subscription'];
+$v2Answer=static fn(string $lab,string $auth,array $info):array=>['version'=>2,'app'=>'safeharbor','local_tenant_key'=>'1','tenant_id'=>100,
+    'tenant_slug'=>'provider-1','status'=>'active','revision'=>1,'credential_version'=>1]
+    +westy_tenant_ai_selection_v2($lab,$auth,'synthetic-model','low',$info)
+    +($auth==='subscription'?['runner'=>['connection'=>'c_'.str_repeat('s',43)]]:['api_key'=>'synthetic-no-network']);
+$v2Small=['input'=>100,'cached_input'=>0,'cache_write'=>0,'cache_write_1h'=>0,'output'=>30];
+$v2Heavy=['input'=>1000,'cached_input'=>0,'cache_write'=>0,'cache_write_1h'=>0,'output'=>400000];
+$v2Priced=['rates'=>['input'=>2000000,'cached_input'=>500000,'cache_write'=>0,'cache_write_1h'=>0,'output'=>6000000],'rates_basis'=>'provider'];
+$v2Attempts=static function(string $operation)use($pdo):array{
+    $q=$pdo->prepare('SELECT a.* FROM portal_westy_ai_attempts a JOIN portal_westy_turns t ON t.id=a.turn_id WHERE t.operation_key=? ORDER BY a.sequence');
+    $q->execute([$operation]);return $q->fetchAll(PDO::FETCH_ASSOC);
+};
+$v2Turn=static function(string $operation)use($pdo):array{
+    $q=$pdo->prepare('SELECT state,reason_code,reply_json,charged_microusd FROM portal_westy_turns WHERE operation_key=?');
+    $q->execute([$operation]);return $q->fetch(PDO::FETCH_ASSOC);
+};
+$v2Budget=static function()use($pdo,$scope):int{
+    $q=$pdo->prepare('SELECT charged_microusd FROM portal_westy_budgets WHERE tenant_id=? AND client_id=? AND month_key=?');
+    $q->execute([$scope['tenant'],$scope['client'],gmdate('Y-m')]);return (int)$q->fetchColumn();
+};
+foreach([
+    'a subscription turn with no reported usage'=>[$v2Answer('openai','subscription',$v2Info([])),null,null,'subscription'],
+    'an xAI turn above its estimated hold'=>[$v2Answer('xai','api_key',$v2Info($v2Priced)),$v2Heavy,$v2Small,'estimate_exceeded'],
+    'an API-key model with no known rates'=>[$v2Answer('openai','api_key',$v2Info(['rates'=>null,'rates_basis'=>'unknown'])),$v2Small,$v2Small,'reservation'],
+] as $v2Label=>[$v2Selected,$v2FirstUsage,$v2NextUsage,$v2SettledAs]){
+    $v2Calls=0;$v2Queues=0;$v2Lost=false;
+    $v2Provider=static function($selection,$system,$messages,$options,$emit,$alive)use(&$v2Calls,&$v2Lost,$plans,$device,$v2FirstUsage,$v2NextUsage):array{
+        $v2Calls++;
+        $last=end($messages);
+        if(($last['role']??null)==='tool'&&($last['call_id']??null)==='v2_wait'){
+            // The continuation: it has the real receipt, and its reply is lost when the fixture says so.
+            check(str_contains(json_encode($last),'synthetic version 2 evidence'),'the continued model step is given the actual tool output');
+            if($v2Lost)return ['ok'=>false,'reason'=>'provider_unavailable','usage'=>null];
+            $emit('The completed check is in.');
+            return ['ok'=>true,'tool_calls'=>[],'usage'=>$v2NextUsage];
+        }
+        $args=['device_reference'=>$device,'pipeline'=>$plans[0],'effect'=>'Read synthetic diagnostic evidence'];
+        // The saved continuation has the shape the route's own adapter produces.
+        $replay=['role'=>'provider','output'=>[westy_tenant_ai_auth($selection)==='subscription'
+            ?['type'=>'tool_call','id'=>'v2_wait','name'=>'inspect_computer','arguments'=>(object)$args]
+            :['type'=>'function_call','call_id'=>'v2_wait','name'=>'inspect_computer','arguments'=>json_encode($args)]],'auth'=>$selection['auth']];
+        foreach(['provider','model','effort','revision','credential_version'] as $field)$replay[$field]=$selection[$field]??null;
+        return ['ok'=>true,'tool_calls'=>[['id'=>'v2_wait','name'=>'inspect_computer','arguments'=>$args]],'continuation'=>$replay,'usage'=>$v2FirstUsage];
+    };
+    $v2Endpoint=static function($body,$headers)use(&$v2Queues):array{
+        $wire=json_decode($body,true);
+        if($wire['action']==='shell_queue'){$v2Queues++;$receipt=['state'=>'queued','result'=>null];}
+        else $receipt=['state'=>'completed','result'=>['stdout'=>'synthetic version 2 evidence','stderr'=>'','exit_code'=>0]];
+        return ['status'=>200,'body'=>json_encode(['ok'=>true,'contract'=>PORTAL_DESKTOP_CONTEXT,'result'=>['action_id'=>str_repeat('7',32)]+$receipt+['retry_allowed'=>false]])];
+    };
+    $v2Message=static fn(array $r)=>portal_westy_message($pdo,$a,$r,$v2Provider,static fn()=>$a,transport:$v2Endpoint,aiResolver:static fn()=>$v2Selected);
+    $v2Waiting=static function()use($pdo,$scope,$newRequest,$v2Message,$v2Attempts,&$v2Calls,&$v2Queues):array{
+        $v2Calls=0;$v2Queues=0;$started=$newRequest();$v2Message($started);
+        $waiting=portal_westy_run_find($pdo,$scope,$started['operation']);$first=$v2Attempts($started['operation']);
+        return [$started,$waiting,$first,['action'=>'run_resume','operation'=>$started['operation'],'conversation'=>$waiting['conversation_id'],'sequence'=>1]];
+    };
+
+    $v2Before=$v2Budget();
+    [$v2Started,$v2Run,$v2First,$v2Resume]=$v2Waiting();$v2Receipt=json_decode($v2First[0]['usage_json'],true);
+    // The attempt and the turn are recorded at the hold; a computed cost above it is charged to the month's budget.
+    check($v2Budget()-$v2Before===(int)$v2First[0]['charged_microusd']+($v2Receipt['under_recorded_microusd']??0),
+        'the month’s budget is charged the attempt and any computed cost above its hold: '.$v2Label);
+    check($v2Calls===1&&$v2Queues===1&&$v2Run['state']==='waiting'&&count($v2First)===1&&$v2First[0]['state']==='complete'&&$v2First[0]['catalog_version']==='answer-v2',
+        'the tool is queued once and its completed attempt waits for the receipt: '.$v2Label);
+    check($v2Receipt['known']===false&&($v2Receipt['settled']??null)===$v2SettledAs&&(int)$v2First[0]['charged_microusd']===(int)$v2First[0]['reserve_microusd']
+        &&($v2SettledAs==='subscription'?(int)$v2First[0]['reserve_microusd']===0:(int)$v2First[0]['reserve_microusd']>0)
+        &&(($v2Receipt['under_recorded_microusd']??0)>0)===($v2SettledAs==='estimate_exceeded'),
+        'that attempt is settled at its hold, flagged only when the hold was an estimate that was exceeded: '.$v2Label);
+    $v2Message($v2Resume);$v2Message($v2Resume);
+    $v2All=$v2Attempts($v2Started['operation']);$v2Saved=$v2Turn($v2Started['operation']);
+    check($v2Calls===2&&$v2Queues===1&&count($v2All)===2&&$v2All[1]['state']==='complete'&&portal_westy_run_find($pdo,$scope,$v2Started['operation'])['state']==='complete',
+        'the reply continues once, with nothing queued again: '.$v2Label);
+    check($v2Saved['state']==='complete'&&str_contains($v2Saved['reply_json'],'The completed check is in.')
+        &&(int)$v2Saved['charged_microusd']===(int)$v2All[0]['charged_microusd']+(int)$v2All[1]['charged_microusd'],
+        'the continued answer is saved and the turn is charged for both attempts: '.$v2Label);
+
+    // A continuation whose reply is lost did not complete: it is not settled and nothing continues from it.
+    [$v2Started,$v2Run,$v2First,$v2Resume]=$v2Waiting();$v2Lost=true;
+    $v2Message($v2Resume);$v2Lost=false;
+    $v2All=$v2Attempts($v2Started['operation']);$v2Saved=$v2Turn($v2Started['operation']);
+    check($v2Calls===2&&count($v2All)===2&&$v2All[1]['state']==='unavailable'&&!array_key_exists('settled',json_decode($v2All[1]['usage_json'],true))
+        &&(int)$v2All[1]['charged_microusd']===(int)$v2All[1]['reserve_microusd']&&$v2Saved['state']==='unavailable'&&$v2Saved['reason_code']==='provider_unavailable',
+        'a lost reply keeps its whole hold and is not settled: '.$v2Label);
+    foreach([1,2] as $v2Sequence){
+        try{$v2Message(['sequence'=>$v2Sequence]+$v2Resume);}catch(PortalWestyException){}
+    }
+    check($v2Calls===2&&$v2Queues===1&&count($v2Attempts($v2Started['operation']))===2,'nothing continues after a lost reply: '.$v2Label);
+}
+unset($settings['tenant_ai']['runner']);
 echo 'PASS general tool continuation MySQL: '.$checks." checks\n";

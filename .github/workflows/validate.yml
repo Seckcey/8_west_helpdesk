@@ -206,6 +206,7 @@ jobs:
           php app/tests/suite_preferences_test.php
           php app/tests/ai_federation_test.php
           php app/tests/tenant_ai_catalog_test.php
+          php app/tests/tenant_ai_v2_test.php
           php app/tests/portal_auth_test.php
           php app/tests/portal_login_test.php
           php app/tests/portal_data_test.php
