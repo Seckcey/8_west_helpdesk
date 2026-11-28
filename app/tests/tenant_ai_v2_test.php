@@ -256,15 +256,22 @@ check(!safeharbor_tenant_ai_ready($plan) && !ai_enabled() && !portal_westy_ai_ru
 $r=$staff();
 check($r['ok']===false && !isset($r['data']) && $r['usage']===null && $r['cost_micro_usd']===null && $r['auth']==='subscription'
     && $f['lab']===[] && $f['runner']===[],'the staff call fails with nothing sent to a lab, a house key or a runner');
-$r=$portal();
-check($r['ok']===false && $r['reason']==='needs_setup' && $r['usage']===null && $r['cost_micro_usd']===null && $deltas===[]
-    && $f['lab']===[] && $f['runner']===[],'the portal round reports needs_setup with nothing sent');
+// A customer is told only that Westy is unavailable. That a subscription needs setup is in the log, for staff.
+$needsSetup=static fn():int=>substr_count((string)file_get_contents($log),'"reason":"needs_setup"');
+$before=$needsSetup();$r=$portal();
+check($r['ok']===false && $r['reason']==='ai_unavailable' && $r['usage']===null && $r['cost_micro_usd']===null && $deltas===[]
+    && $f['lab']===[] && $f['runner']===[],'the portal round ends as unavailable with nothing sent, and its reason does not say why');
+check($needsSetup()===$before+1 && !str_contains(json_encode($r),'needs_setup'),'the log names needs_setup; the result a customer is shown does not');
 foreach([['url'=>'https://runner.example/turn']+V2_RUNNER,['secret'=>'short']+V2_RUNNER,array_diff_key(V2_RUNNER,['app'=>1]),[]] as $bad){
     v2_use('subscription',$bad);
     $r=$portal();
-    check(!ai_enabled() && !portal_westy_ai_runnable($status()) && $r['ok']===false && $r['reason']==='needs_setup' && $f['runner']===[] && $f['lab']===[],
+    check(!ai_enabled() && !portal_westy_ai_runnable($status()) && $r['ok']===false && $r['reason']==='ai_unavailable' && $f['runner']===[] && $f['lab']===[],
         'a malformed runner setting is the same as none');
 }
+// An API key that is not usable keeps the reason it has always had: only a subscription's is replaced.
+v2_use('v1');
+$r=$portal(static fn():array=>['ok'=>false,'reason'=>'needs_setup','usage'=>null]);
+check($r['ok']===false && $r['reason']==='needs_setup','a version 1 round that reports needs_setup is passed on unchanged');
 
 // ── Subscription with this host's runner configured ──
 v2_use('subscription',V2_RUNNER);

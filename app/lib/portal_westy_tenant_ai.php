@@ -358,7 +358,7 @@ function portal_westy_ai_run(PDO $pdo,array $context,array $snapshot,array $mess
                 $tools=array_values(array_filter($tools,static fn(array $tool):bool=>!in_array($tool['name'],PORTAL_WESTY_HELP_TOOLS,true)));
             }
             $options=['max_output_tokens'=>$maxOutput,'max_input_tokens'=>PORTAL_WESTY_AI_MAX_INPUT,'tools'=>$tools];
-            // A subscription turn goes to the runner this host has configured; with none it reports needs_setup.
+            // A subscription turn goes to the runner this host has configured; with none the SDK reports needs_setup.
             if(westy_tenant_ai_auth($selection)==='subscription')$options['runner']=safeharbor_tenant_ai_runner();
             $recoveryKey=$round===0?portal_westy_desktop_recovery_key($context,$operation,$partial,$tools,$desktopAvailability):null;
             $deferredText='';
@@ -404,6 +404,9 @@ function portal_westy_ai_run(PDO $pdo,array $context,array $snapshot,array $mess
                 $buffer->discard();
                 $reason=is_string($result['reason']??null)?$result['reason']:'provider_unavailable';
                 portal_westy_ai_failure_diagnostic($operation,$sequence,$round+1,$reason,null,null,$result);
+                // The line above names a subscription that needs setup, for staff. How the MSP connects its AI
+                // is not a customer's business: the reply and its stored reason say only that Westy is unavailable.
+                if($reason==='needs_setup' && westy_tenant_ai_auth($selection)==='subscription')$reason='ai_unavailable';
                 return ['ok'=>false,'reason'=>$reason,
                     'usage'=>$known?$usage:null,'cost_micro_usd'=>$known?$cost:null,'rounds'=>$receipts];
             }

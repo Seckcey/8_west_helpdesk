@@ -207,7 +207,12 @@ function portal_westy_message(PDO $pdo,array $context,array $request,?callable $
     $aiSelection=portal_westy_ai_selection($aiSnapshot,$c);
     if($aiSnapshot['status']==='internal_legacy' && trim($c['api_key'])==='')throw new PortalWestyException('ai_unavailable',503);
     // A subscription selection with no runner configured on this host: nothing is reserved, sent or substituted.
-    if($aiSnapshot['status']==='active' && !safeharbor_tenant_ai_ready($aiSnapshot))throw new PortalWestyException('needs_setup',503);
+    // The customer is told only that Westy is unavailable, as for any other missing connection; the log names
+    // needs_setup for staff (round 0: refused before any model round).
+    if($aiSnapshot['status']==='active' && !safeharbor_tenant_ai_ready($aiSnapshot)){
+        portal_westy_ai_failure_diagnostic($key,(int)($run['sequence']??0),0,'needs_setup');
+        throw new PortalWestyException('ai_unavailable',503);
+    }
     $text=$request['message'] ?? null;
     $selected=$request['device_reference']??null;
     if($selected!==null&&(!is_string($selected)||!preg_match('/^[1-9][0-9]{0,9}:[a-f0-9]{64}$/D',$selected)))throw new PortalWestyException('invalid_request',400);
