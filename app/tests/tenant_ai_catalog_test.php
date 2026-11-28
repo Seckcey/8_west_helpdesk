@@ -111,18 +111,19 @@ check($failed->result()['ok']===false && $failed->result()['usage']===$result['u
 
 $root=dirname(__DIR__,2);
 $manifest=json_decode(file_get_contents($root.'/docs/tenant-ai-vendor-manifest.json'),true,32,JSON_THROW_ON_ERROR);
-check($manifest['upstream']==='Seckcey/8_west_westy' && $manifest['commit']==='8db0946f705dd85f31cc5ecacde8a3c9000b2b9d'
-    && $manifest['contract']===1 && $manifest['catalog']==='2026-10-04.1','reviewed upstream commit, wire contract and credential catalog');
+check($manifest['upstream']==='Seckcey/8_west_westy' && $manifest['commit']==='59ceac181a7f2bdfdc12c9587e6b6d9df6c0a107'
+    && $manifest['contract']===1 && $manifest['answer_versions']===[1,2] && $manifest['catalog']==='2026-10-04.1','reviewed upstream commit, wire contract and credential catalog');
 $upstreamFiles=[
-    'app/lib/tenant_ai/tenant_ai_contract.php'=>'2c6da6b49409fbafbedb35abbd2a8996a367f59cd31e57e9aafbd3ed5e3335e0',
-    'app/lib/tenant_ai/tenant_ai_client.php'=>'f0a56ba97f91f9bbb0285385ba51e77f310184c65f06724f2834f2034005f830',
-    'app/lib/tenant_ai/tenant_ai_provider.php'=>'db55a1fdd400698b709c498ff5e497189ca609e9e3c88f011afc396925083268',
-    'app/lib/tenant_ai/tenant_ai_stream.php'=>'8b8640316050d88dc5c5c4af5b39ad6ab4053bd3d7a265edc096d07c0d6b60f0',
-    'app/lib/tenant_ai/tenant_ai_engine.php'=>'f6f8afd4f02838a801f2c4e4e62db6de4ea5b0ff3281666c9dbbc0eae1aec009',
+    'app/lib/tenant_ai/tenant_ai_contract.php'=>'bd039855ebe1cacfd15bb8a17499c92a15896d29e2ac87cb51a139b118a6b308',
+    'app/lib/tenant_ai/tenant_ai_client.php'=>'05c4cc2d687e3060dfaee55cc35619065383560024be7fee947fad4c5234f9b6',
+    'app/lib/tenant_ai/tenant_ai_provider.php'=>'f5c40bcb61d1a49122544f45cc6708dfcadf2fc99b27a9f834e6d2c450d83129',
+    'app/lib/tenant_ai/tenant_ai_runner.php'=>'6cda70ee480214751f5b3bce8279e5c4ffb7967152bdbfe13ed8c3885d9060be',
+    'app/lib/tenant_ai/tenant_ai_stream.php'=>'114f1034c231c55a03a30655d2f6d7c0d15a9492a48be0096487bb17e0f6ad2d',
+    'app/lib/tenant_ai/tenant_ai_engine.php'=>'110089e8bc3ec3aa433184c34d7e33c6ff0c0f72b6588cd0ee4f024c766b05a5',
 ];
 $providerPath='app/lib/tenant_ai/tenant_ai_provider.php';
-$providerHash='19ac3e43d96ef2fe011de556a3f06fdd9ba15b683a016e2472884e31c0e5be0a';
-check($manifest['upstream_files']==$upstreamFiles,'all five upstream hashes match the reviewed commit');
+$providerHash='2c8f803bb2722cc5bb3d01e647723f12fae34ae0d0218bf6d9547fc520c3483a';
+check($manifest['upstream_files']==$upstreamFiles,'all six upstream hashes match the reviewed commit');
 check(!array_key_exists('local_patch',$manifest) && !array_key_exists('client_spend_limit_patch',$manifest),'catalog and spend-limit changes are upstream');
 $providerPatch=$manifest['provider_input_count_patch']??null;
 check(is_array($providerPatch) && $providerPatch['id']==='westy-input-count-2026-10-11.1'

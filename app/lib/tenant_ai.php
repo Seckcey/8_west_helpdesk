@@ -13,6 +13,23 @@ function safeharbor_tenant_ai_resolve(int $tenantId,string $action='status',?int
     return $resolved;
 }
 
+/** This host's own subscription runner settings (`tenant_ai.runner` in the protected configuration, absent by
+ * default). The address and secret never come from an 8 West ID answer. The shared client checks the shape. */
+function safeharbor_tenant_ai_runner():?array
+{
+    $config=cfg('tenant_ai',[]);
+    $runner=is_array($config)?($config['runner']??null):null;
+    return is_array($runner)?$runner:null;
+}
+
+/** An active selection this host can dispatch. A subscription runs only through the runner configured here;
+ * without one it needs setup, and nothing falls back to another provider or a house key. */
+function safeharbor_tenant_ai_ready(array $resolved):bool
+{
+    if(($resolved['status']??'')!=='active')return false;
+    return westy_tenant_ai_auth($resolved)!=='subscription' || westy_tenant_ai_runner_config(safeharbor_tenant_ai_runner());
+}
+
 function safeharbor_staff_ai_context(?int $expectedUser=null,string $action='status',?int $revision=null):array
 {
     try {

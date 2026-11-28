@@ -42,18 +42,38 @@ function portal_westy_ai_selection(array $resolved,array $config):array
             'api_key'=>$config['api_key']??'']+westy_tenant_ai_selection('openai','gpt-6.1-sol','medium');
     }
     if(($resolved['status']??'')!=='active')throw new PortalWestyException('ai_unavailable',503);
+    // A version 2 answer may name any model its lab lists. The portal's turn and attempt records hold 64 characters.
+    if(strlen((string)($resolved['model']??''))>64)throw new PortalWestyException('ai_unavailable',503);
     return $resolved;
 }
 
-/** Catalog names of the model and effort the next reply will use; read-only, never a choice. */
+/** Whether the portal can run the resolved MSP selection now. A subscription needs this host's own runner
+ * settings: without them it needs setup, and nothing falls back to another provider or key. */
+function portal_westy_ai_runnable(array $resolved):bool
+{
+    return strlen((string)($resolved['model']??''))<=64 && safeharbor_tenant_ai_ready($resolved);
+}
+
+/** The portal's per-round bounds, cut to the selected model's own limits (a version 2 model may allow less). */
+function portal_westy_ai_bounds(array $selection):array
+{
+    $limits=westy_tenant_ai_limits($selection);
+    return ['input'=>min(PORTAL_WESTY_AI_MAX_INPUT,$limits['max_input_tokens']),'output'=>min(PORTAL_WESTY_AI_MAX_OUTPUT,$limits['max_output_tokens'])];
+}
+
+/** Names of the model and effort the next reply will use; read-only, never a choice. A version 1 selection is
+ * named from the frozen catalog, a version 2 selection by the label in its signed answer. */
 function portal_westy_ai_display(array $resolved):?array
 {
     if(!in_array($resolved['status']??'',['active','internal_legacy'],true))return null;
-    $selection=portal_westy_ai_selection($resolved,[]);
-    $entry=westy_tenant_ai_catalog()[$selection['provider']??'']['models'][$selection['model']??'']??null;
-    if(!is_array($entry))return null;
+    try{
+        $selection=portal_westy_ai_selection($resolved,[]);
+        $info=westy_tenant_ai_selected($selection)['model_info'];
+    }catch(Throwable){return null;}
     $effort=['low'=>'Low','medium'=>'Medium','high'=>'High','xhigh'=>'Extra high','max'=>'Max'][$selection['effort']??'']??null;
-    return ['model'=>$entry['label'],'effort'=>$effort];
+    // A version 2 model may have an effort this list does not know; it is shown as the lab spells it.
+    if($effort===null && array_key_exists('model_info',$selection) && ($selection['effort']??'')!=='')$effort=ucfirst($selection['effort']);
+    return ['model'=>$info['label'],'effort'=>$effort];
 }
 
 /** An authority read that failed (an exception, or the client's "unavailable" for an unanswered,
@@ -71,7 +91,8 @@ function portal_westy_ai_read_twice(callable $read):?array
 
 function portal_westy_ai_same_selection(array $before,array $after):bool
 {
-    foreach(['status','revision','app','local_tenant_key','tenant_id','tenant_slug','provider','model','effort','catalog','credential_version'] as $field)
+    // `auth` (API key or subscription) exists only in a version 2 answer; both sides lack it in version 1.
+    foreach(['status','revision','app','local_tenant_key','tenant_id','tenant_slug','provider','auth','model','effort','catalog','credential_version'] as $field)
         if(($before[$field]??null)!==($after[$field]??null))return false;
     return true;
 }
@@ -124,10 +145,12 @@ function portal_westy_ai_tools(PDO $pdo,array $context, array $selection,?string
     $desktopAvailability='tool_limit';
     $referenceOnly=false;
     if((int)($context['tool_run']['sequence']??0)>=($general?20:5))return [];
-    $model=westy_tenant_ai_catalog()[$selection['provider']??'']['models'][$selection['model']??'']??[];
-    if(!in_array('tools',$model['capabilities']??[],true)){
+    // What the selected model can do on the route it is reached by: the frozen catalog for a version 1
+    // selection, the signed model description cut to the adapter (or the runner) for version 2.
+    try{$capabilities=westy_tenant_ai_route($selection)['capabilities'];}catch(Throwable){$capabilities=null;}
+    if(!in_array('tools',$capabilities??[],true)){
         $desktopAvailability='unsupported_model';
-        $referenceOnly=isset($model['capabilities']);
+        $referenceOnly=$capabilities!==null;
         return [];
     }
     $tools=[];
@@ -136,7 +159,8 @@ function portal_westy_ai_tools(PDO $pdo,array $context, array $selection,?string
     if(portal_westy_tools_enabled()&&isset($context['tool_run']))array_push($tools,...($general?portal_westy_terminal_definitions():portal_westy_shell_definitions()));
     if($general&&portal_westy_tools_enabled()&&isset($context['tool_run']))array_push($tools,...portal_westy_recovery_definitions());
     $desktopAvailability='unsupported_model';
-    if(($model['computer_use']['typed_functions_with_images']??false)===true){
+    // Computer assistance is our typed functions plus screenshots, so it needs both tools and images.
+    if(in_array('image',$capabilities,true)){
         $desktopAvailability='adapter_unavailable';
         if(function_exists('portal_westy_desktop_definitions')){
             $desktopAvailability=null;
@@ -145,7 +169,26 @@ function portal_westy_ai_tools(PDO $pdo,array $context, array $selection,?string
     }
     if(function_exists('portal_westy_help_definitions')&&function_exists('portal_westy_help_enabled')&&portal_westy_help_enabled())
         array_push($tools,...portal_westy_help_definitions());
+    if(westy_tenant_ai_auth($selection)==='subscription')foreach($tools as &$tool)$tool['input_schema']=portal_westy_ai_runner_schema($tool['input_schema']);
+    unset($tool);
     return $tools;
+}
+
+/** The subscription runner checks tool arguments itself and refuses a schema that uses a keyword it cannot
+ * enforce; `pattern` is one. Each value these schemas describe with it (a process or observation id) is checked
+ * again by this host or by the device service before use, so the keyword is left out of the copy sent on a
+ * subscription turn. A property that is merely named "pattern" is kept. API-key turns send the schemas unchanged. */
+function portal_westy_ai_runner_schema(mixed $schema):mixed
+{
+    if(!is_array($schema))return $schema;
+    if(is_string($schema['pattern']??null))unset($schema['pattern']);
+    foreach(['properties','$defs','definitions'] as $map)if(is_array($schema[$map]??null))
+        foreach($schema[$map] as $name=>$child)$schema[$map][$name]=portal_westy_ai_runner_schema($child);
+    foreach(['items','additionalProperties','not','if','then','else'] as $key)
+        if(is_array($schema[$key]??null))$schema[$key]=portal_westy_ai_runner_schema($schema[$key]);
+    foreach(['anyOf','allOf','oneOf','prefixItems'] as $list)if(is_array($schema[$list]??null))
+        foreach($schema[$list] as $index=>$child)$schema[$list][$index]=portal_westy_ai_runner_schema($child);
+    return $schema;
 }
 
 /** One content-free record at the actual provider boundary, never a tool result. */
@@ -180,8 +223,11 @@ function portal_westy_desktop_context(PDO $pdo,array $context,string $conversati
  * 1,200 tokens is the floor, so an expensive model is never refused sooner than before. */
 function portal_westy_ai_output_allowance(array $selection,int $remaining):?int
 {
-    foreach([PORTAL_WESTY_AI_MAX_OUTPUT,4000,2000,1200] as $tokens)
-        if(westy_tenant_ai_reserve($selection,PORTAL_WESTY_AI_MAX_INPUT,$tokens,5)<=$remaining)return $tokens;
+    $bounds=portal_westy_ai_bounds($selection);
+    foreach([PORTAL_WESTY_AI_MAX_OUTPUT,4000,2000,1200] as $tokens){
+        $tokens=min($tokens,$bounds['output']);
+        if(westy_tenant_ai_reserve($selection,$bounds['input'],$tokens,5)<=$remaining)return $tokens;
+    }
     return null;
 }
 
@@ -294,6 +340,8 @@ function portal_westy_ai_run(PDO $pdo,array $context,array $snapshot,array $mess
                 $tools=array_values(array_filter($tools,static fn(array $tool):bool=>!in_array($tool['name'],PORTAL_WESTY_HELP_TOOLS,true)));
             }
             $options=['max_output_tokens'=>$maxOutput,'max_input_tokens'=>PORTAL_WESTY_AI_MAX_INPUT,'tools'=>$tools];
+            // A subscription turn goes to the runner this host has configured; with none it reports needs_setup.
+            if(westy_tenant_ai_auth($selection)==='subscription')$options['runner']=safeharbor_tenant_ai_runner();
             $recoveryKey=$round===0?portal_westy_desktop_recovery_key($context,$operation,$partial,$tools,$desktopAvailability):null;
             $deferredText='';
             $buffer=new PortalWestyTextBuffer(static function(string $text)use($output,$alive,$recoveryKey,&$deferredText):void{
@@ -541,7 +589,8 @@ function portal_westy_ai_attempt(PDO $pdo,int $turnId,array $scope,array $select
     if($sequence>(portal_westy_terminal_installed($pdo)?21:6))throw new PortalWestyException('tool_limit');
     $q=$pdo->prepare("INSERT INTO portal_westy_ai_attempts(turn_id,sequence,tenant_id,client_id,scope_key,provider,model_name,catalog_version,ai_revision,credential_version,desktop_task_id,request_fingerprint,state,reserve_microusd,charged_microusd,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)");
     $q->execute([$turnId,$sequence,$scope['tenant'],$scope['client'],$scope['key'],$selection['provider'],$selection['model'],
-        $selection['catalog'],$selection['revision'],$selection['credential_version'],$desktopTask,$fingerprint,$reserve,$reserve,gmdate('Y-m-d H:i:s')]);
+        // A version 2 answer has no catalog: its model description came in the signed answer itself.
+        $selection['catalog']??'answer-v2',$selection['revision'],$selection['credential_version'],$desktopTask,$fingerprint,$reserve,$reserve,gmdate('Y-m-d H:i:s')]);
     return (int)$pdo->lastInsertId();
 }
 

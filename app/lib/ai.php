@@ -28,7 +28,7 @@ function ai_config(): array
 function ai_enabled(): bool
 {
     $context=safeharbor_staff_ai_context();
-    return ($context['status']??'')==='active'
+    return safeharbor_tenant_ai_ready($context)
         || (($context['status']??'')==='internal_legacy' && ai_legacy_enabled());
 }
 
@@ -52,7 +52,8 @@ function ai_provider_complete(string $system, string $user, array $schema): arra
     $actor=function_exists('current_user')?current_user():null;
     if(!is_array($actor) || (int)($actor['id']??0)<1)return ['ok'=>false,'error'=>'Your AI connection is unavailable.'];
     $legacy=['enabled'=>true]+ai_config();
-    $ai=westy_tenant_ai_engine_config(safeharbor_staff_ai_context((int)$actor['id']),$legacy);
+    // The runner settings matter only to a subscription selection; an API-key call never reads them.
+    $ai=westy_tenant_ai_engine_config(safeharbor_staff_ai_context((int)$actor['id']),$legacy,safeharbor_tenant_ai_runner());
     $ai['max_tokens']=(int)($legacy['max_tokens']??8000);
     $ai['tenant_ai_refresh']=static fn(string $action,int $revision):array=>safeharbor_staff_ai_context((int)$actor['id'],$action,$revision);
     return westy_tenant_ai_engine_complete($ai,$system,[['role'=>'user','content'=>[['type'=>'text','text'=>$user]]]],$schema,

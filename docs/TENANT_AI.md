@@ -1,6 +1,6 @@
 # MSP-owned Westy AI in Safeharbor
 
-Safeharbor resolves AI configuration from the customer's provider MSP in 8 West ID. The MSP owns the API key, chooses provider/model/effort and pays usage. Managed customers do not configure a separate AI account. Normal ticket forms, manual support and existing device diagnostics/repair remain available without AI or a connected desktop companion.
+Safeharbor resolves AI configuration from the customer's provider MSP in 8 West ID. The MSP connects its own API key or its own subscription, chooses provider/model/effort and pays usage. The provider can be OpenAI, Anthropic (Claude), xAI (Grok) or Google (Gemini). Managed customers do not configure a separate AI account. Normal ticket forms, manual support and existing device diagnostics/repair remain available without AI or a connected desktop companion.
 
 `tenant_ai.enabled` ships false, with an empty `service_secret` and null internal binding IDs. Configure the exact reviewed app-local/canonical MSP binding and dedicated HMAC secret only through the accepted release plan. `internal_tenant_id` and `internal_local_tenant_key` must both match before the explicitly preserved internal legacy path is eligible. Unknown tenants, missing bindings and revoked access never use a shared fallback key.
 
@@ -52,7 +52,7 @@ Do not grant schema-wide DELETE. The restricted-account fixture verifies real de
 
 The workspace receipt adds the v1 app-local AI binding key. The privileged ID receiver verifies the current manifest and registers that immutable mapping. Failure to enroll AI does not undo the normal Safeharbor workspace.
 
-Safeharbor vendors the PHP SDK from `Seckcey/8_west_westy` commit `8db0946f705dd85f31cc5ecacde8a3c9000b2b9d`. Catalog review `2026-11-20.1` includes `gpt-6.1-sol` and the corrected Sonnet 5.5 cached-input estimate. Credentials still use catalog `2026-10-04.1`. Safeharbor sends no `role` on status or resolve requests and uses the MSP's base selection. The upstream client handles `spend_limit`. The sole local patch is the provider input-count fallback, `westy-input-count-2026-10-11.1`. The vendor manifest records the upstream and installed SHA-256 hashes of all five files using canonical LF bytes.
+Safeharbor vendors the PHP SDK from `Seckcey/8_west_westy` commit `59ceac181a7f2bdfdc12c9587e6b6d9df6c0a107`, which adds answer version 2 (see "Four labs, API key or subscription" below) and a sixth file, `tenant_ai_runner.php`, that the provider file requires. Catalog review `2026-11-20.1` includes `gpt-6.1-sol` and the corrected Sonnet 5.5 cached-input estimate. Credentials still use catalog `2026-10-04.1`. Safeharbor sends no `role` on status or resolve requests and uses the MSP's base selection. The upstream client handles `spend_limit`. The sole local patch is the provider input-count fallback, `westy-input-count-2026-10-11.1`, re-applied to the new provider file because upstream still refuses text over the byte bound without counting it. It is two changed lines and a comment: text whose byte bound is over the effective input limit is counted by the lab's own counting endpoint (OpenAI, Claude, Gemini) instead of being refused; xAI and subscription turns have no such endpoint and are refused as upstream does. The vendor manifest records the upstream and installed SHA-256 hashes of all six files using canonical LF bytes.
 
 The existing `westy_ai_failure` log line now also carries `http`, `transport` (the curl error number), `provider_type`, `provider_code` and `provider_param`. `http` is an integer (0 or 100-599) and `transport` an integer (0-99); out-of-range values are omitted. The three provider fields come from closed lists, checked in the SDK and again in `portal_westy_ai_failure_provider`; any other value is written as `unclassified`, and no provider message or body is logged. The line is bounded to 1024 bytes and falls back to the original fields if it would be longer. A streamed non-200 response is classified as HTTP 401/403 `credentials_refused`, 404 `model_unavailable`, 429 `quota_unavailable`, and any other status (for example 400) as the existing generic `provider_unavailable`. A stream parser failure is `provider_invalid`, `provider_limit` or `provider_unavailable`. This adds source visibility and classification only; it does not fix the cause of the original first-call failure. Diagnostic visibility was protected-released at `dc074fb7667e1d9835765d09e9f8f653f0ce4078`; a subsequent normal signed-in synthetic greeting still failed with HTTP 0 and cURL 28. Successful administrative provider and stream checks do not establish normal portal restoration or General acceptance.
 
@@ -63,6 +63,44 @@ For that release, PR Validate `38316887302` and exact-main Validate `38317375398
 `20261004_tenant_ai.sql` is applied in production. The one-off release kit that applied it has been retired; a later schema change ships with `bash deploy/deploy.sh --migrate <file.sql>` (see `deploy/README.md`).
 
 Validation includes the pure receipt fixture, restricted-runtime portal MySQL tests, suite SSO tests and exact-schema recovery fixtures. Tests use synthetic provider adapters and isolated databases; no paid calls, production grants, production schema or native packages are changed by this work. The coordinator owns final aggregate-source validation, merge, deployment and live acceptance.
+
+## Four labs, API key or subscription (answer version 2)
+
+The signed request Safeharbor sends is unchanged. 8 West ID still answers in version 1 for an OpenAI or Anthropic API key on one of the six frozen catalog models, and Safeharbor handles that answer exactly as before. Any other selection arrives as a version 2 answer, which Safeharbor now accepts:
+
+| Provider id | Lab | With an API key | With a subscription |
+| --- | --- | --- | --- |
+| `openai` | OpenAI | Responses API | ChatGPT plan, through the runner |
+| `anthropic` | Anthropic (Claude) | Messages API | Claude plan, through the runner |
+| `xai` | xAI (Grok) | Responses API at `api.x.ai` | SuperGrok or X Premium plan, through the runner |
+| `google` | Google (Gemini) | Gemini Developer API `generateContent` | Google AI plan, through the runner |
+
+A version 2 answer names its auth mode (`api_key` or `subscription`) and carries the model's own description (`model_info`: label, efforts, limits, capabilities and rates), so the model can be any one the lab lists. A version 1 answer is still checked against the frozen catalog.
+
+**Subscriptions and the runner.** A subscription turn is not sent to a lab. It goes to the internal subscription runner, which drives the lab's own command-line client for that MSP's signed-in plan. 8 West ID gives Safeharbor only an opaque connection reference, which is a credential: it is resolved just before each round, sent only to the runner, and never logged, shown or stored. The runner's address and Safeharbor's runner secret come only from Safeharbor's own protected configuration:
+
+```php
+'tenant_ai' => [
+    // ...
+    'runner' => ['url'=>'unix:/run/8west-subscription-runner/runner.sock', 'app'=>'safeharbor', 'secret'=>'<64 hex>'],
+],
+```
+
+`tenant_ai.runner` is absent by default. Without it (or with a malformed one) a subscription selection **needs setup**: staff `ai_enabled()` is false, the portal reports AI as not available, a portal message is refused with `needs_setup` before anything is reserved, and a round that still reaches the dispatcher returns `needs_setup` with nothing sent. Safeharbor never falls back to another provider, to an API key or to the house credential. Tenants on an API key are not affected by whether a runner is configured.
+
+**What the host changed.**
+
+- `safeharbor_tenant_ai_runner()` reads the runner settings and `safeharbor_tenant_ai_ready()` says whether an active selection can be dispatched here. Staff AI passes the runner settings as the third argument of `westy_tenant_ai_engine_config()`; the portal passes them as the `runner` option of `westy_tenant_ai_stream()` for a subscription selection only, so the options of an API-key round are unchanged.
+- The portal names the model with the label from the signed answer, and decides which tools to offer from the model's capabilities on its route: tools need `tools`, and computer assistance (typed functions plus screenshots) also needs `image`. A version 1 model gives the same answers as before.
+- `auth` joins the fields that must not change during a reply, so a switch between API key and subscription ends an in-flight reply the same way a model change does.
+- The portal's per-round bounds (66,048 input and 8,000 output tokens) are cut to a version 2 model's own limits.
+- `portal_westy_ai_attempts.catalog_version` is `answer-v2` for a version 2 selection, which has no catalog. The portal's turn and attempt records hold a model id of at most 64 characters, so a longer id is not available in the portal (staff AI is not affected). No schema change.
+
+**Cost and budgets.** With an API key, cost is computed from the rates in the signed answer. When 8 West ID sends no rates, the cost of a round is unknown and the whole reservation is kept, priced at the highest reviewed rate of any provider. The reservation for an xAI model that may reason includes an allowance of up to 64,000 output tokens per round, because xAI can bill reasoning beyond its output limit; that reservation is an estimate, not a bound, and it is large enough that a small monthly budget can refuse an xAI turn with `cost_limit`. As before, a turn is never charged more than its reservation: a known cost above it is recorded as unknown and charged at the reservation. A subscription has no per-token charge: its reservation is 0, the monthly amount does not apply to it, a round with reported usage costs 0 with its tokens recorded, and a round with no reported usage stays unknown. The daily and hourly message limits still apply to every selection.
+
+**Limits to know.** A subscription turn and a Gemini turn are not streamed: the reply arrives in one piece. A subscription turn takes no PDF, and xAI and subscription turns count each screenshot as a fixed 8,192 tokens. The runner refuses a tool schema that uses `pattern` and some other keywords it cannot enforce. Two portal tool schemas use `pattern` for a process or observation id, so `portal_westy_ai_runner_schema()` leaves that keyword out of the copy sent on a subscription turn; those ids are checked again by the host or the device service before use. The portal's full tool list has not yet been run against the real runner, so another refused keyword would show up there as a failed round, not as a wrong action. Gemini models before 3 refuse an image in a tool result. The xAI and Gemini adapters follow the labs' published shapes and have not been run against a real key from Safeharbor.
+
+Run `php app/tests/tenant_ai_v2_test.php` for the version 2 host checks: an xAI and a Gemini API-key answer accepted and sent to the right route, a subscription answer with no runner (or a malformed one) reporting `needs_setup` with nothing sent, a subscription turn sent to the runner with Safeharbor's own settings, zero-cost and unknown-usage receipts, estimate reservations, tool offers by capability, and a version 1 answer, call, receipt, reservation and options unchanged. It replaces only the three network boundaries (8 West ID, the lab, the runner) in a private copy of the library.
 
 ## Reviewed catalog and MSP administration
 
