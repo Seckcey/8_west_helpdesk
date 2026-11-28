@@ -314,9 +314,9 @@ portal_render_dashboard(portal_authenticated_context(null), ['client'=>['name'=>
           assert.ok(summary?.trim(), 'each result includes its summary');
         }
         if (name === 'employee') {
-          assert.equal(hits[0].href, '#companion-connect');
-          assert.ok(hits.some(hit => hit.href === '#sign-in') && hits.every(hit => !hit.href.startsWith(ID_ORIGIN)),
-            'employee sign-in results include the Safeharbor sign-in guide and stay on the portal');
+          const localSignIn = hits.findIndex(hit => hit.href === '#sign-in');
+          const idSignIn = hits.findIndex(hit => hit.href === ID_ORIGIN + '/help.php#sign-in');
+          assert.ok(localSignIn >= 0 && idSignIn > localSignIn, 'the tied Safeharbor and ID sign-in guides link to their own apps in page-first order');
         }
         if (name === 'owner') assert.equal(hits[0].href, '#give-computer-access');
         await checkGuideWidth(page);
@@ -325,6 +325,11 @@ portal_render_dashboard(portal_authenticated_context(null), ['client'=>['name'=>
         await localHit.click();
         assert.equal(new URL(page.url()).hash, localHref);
 
+        if (['employee', 'owner', 'admin'].includes(name)) {
+          await submitSearch(page, 'how do I change my password');
+          const topThree = await results.locator('li a').evaluateAll(links => links.slice(0, 3).map(link => link.getAttribute('href')));
+          assert.ok(topThree.includes(ID_ORIGIN + '/help.php#my-settings'), name+' finds the ID settings link in the top three');
+        }
         if (name === 'owner' || input.companion) {
           const response = await submitSearch(page, 'passkey');
           checkPublicHtml(await response.text(), name+' passkey search');

@@ -144,16 +144,14 @@ function portal_guide_search(?array $context, string $query, int $limit = 10): a
     }
 
     $links = [];
-    $docs = ['page'=>[], 'other'=>[]];
+    $docs = [];
     foreach ($articles as $id => $article) {
         $links[$id] = ['id'=>$id, 'anchor'=>$article['anchor'], 'title'=>$article['title'],
             'summary'=>$article['summary'], 'href'=>$article['href'], 'app'=>$article['app']];
-        $group = in_array($article['app'], PORTAL_GUIDE_PAGE_APPS, true) ? 'page' : 'other';
-        $docs[$group][] = $links[$id] + ['keywords'=>$article['keywords'], 'body'=>portal_guide_article_plain($article)];
+        $docs[] = $links[$id] + ['keywords'=>$article['keywords'], 'body'=>portal_guide_article_plain($article)];
     }
-    $pageMatches = help_catalog_search($docs['page'], $query, $limit);
-    $otherMatches = help_catalog_search($docs['other'], $query, $limit - count($pageMatches));
-    return array_map(static fn(string $id): array => $links[$id], array_merge($pageMatches, $otherMatches));
+    $matches = help_catalog_search($docs, $query, $limit);
+    return array_map(static fn(string $id): array => $links[$id], $matches);
 }
 
 /** Rows for the Safeharbor Help page, including Companion, in catalog order. */

@@ -166,8 +166,8 @@ check(str_starts_with($reference,$prefix)
     && $position!==false && $position>0 && $last['messages'][$position-1]===['role'=>'user','content'=>[['type'=>'text','text'=>$reference]]]
     && substr_count(json_encode($last['messages']),'Reference help for this message')===1,'round five inserts exactly one user text-part reference immediately before the person');
 $articles=json_decode(substr($reference,strlen($prefix)),true,flags:JSON_THROW_ON_ERROR);
-check(count($articles)===3 && array_column($articles,'id')===['sh-sign-in','sh-request-status','co-connect'],
-    'the fallback for the full employee sign-in question lists exactly the three ranked page guides');
+check(count($articles)===3 && array_column($articles,'id')===['sh-sign-in','co-sign-out','id-passkey-use'],
+    'the fallback for the full employee sign-in question lists the top three guides across apps');
 check($turn['state']==='complete' && $turn['reply']['reply']==='ok' && $turn['run']===null
     && $turn['reply']['sources']===[] && $turn['reply']['tools']===[],'search and the fallback finish without a run, source or device activity');
 
