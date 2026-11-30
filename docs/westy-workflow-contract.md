@@ -85,9 +85,9 @@ system message, `Westy close_no_action: <summary>`, and one `close_no_action`
 receipt. Exact event/body replay returns that receipt with `replayed=true`.
 Changed bytes for the event key conflict.
 
-The workflow's terminal state is `closed_no_action`. Later ticket edits and
-staff notes preserve it. This closure creates no QA requirement, time entry,
-billing outbox row or draft invoice line. The ticket cannot receive time entries.
+A ticket closed with `close_no_action` cannot receive time entries.
+The workflow stays in its final `closed_no_action` state after staff edit the ticket or add notes.
+This closure creates no QA requirement, billing outbox row or draft invoice line.
 The billing worker excludes it from approved-time handoffs, included services,
 AI fees and QA timeout release. Reports count it as a ticket closed by Westy.
 
@@ -607,13 +607,14 @@ auto-close eligibility for any ticket consumed by this workflow. No shared
 Apache restart, source migration, mail send, invoice send, or production canary
 is part of this source change.
 
-**Migration 041 rollout.** The previous v2 handback reader compares the entire
-receipt action enum. Stage the reader in `lib/westy_workflow_grants.php` that
-accepts both exact enum definitions before extending the database. Keep that
-reader in a source rollback. Apply `041_westy_close_no_action.sql` after 036
-through the standard migration procedure during a Safeharbor write freeze.
-After each apply or replay, grant the runtime account `EXECUTE` on
-`westy_close_no_action_schema_health` and verify it returns 1 as that account.
+### Migration 041 rollout
+
+1. Deploy the Safeharbor code that accepts both receipt action enums before applying migration 041.
+2. Apply `041_westy_close_no_action.sql` after migration 036 during a Safeharbor write freeze using the standard migration procedure.
+3. After each apply or replay of 041, grant the runtime account `EXECUTE` on `westy_close_no_action_schema_health` and verify that `SELECT westy_close_no_action_schema_health()` returns `1` as that account.
+
+The previous v2 handback reader compares the entire receipt action enum.
+Keep the compatible reader in `lib/westy_workflow_grants.php` in any source rollback.
 The routine checks the two enums, evidence constraint and no-action guards.
 Existing actions retain their original readiness checks. Preserve the schema
 and receipts on rollback. Reapplying 036 alone would shrink the receipt enum.

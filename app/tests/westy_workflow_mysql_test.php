@@ -74,7 +74,7 @@ PHP;
     }
 }
 /** Exact shipped endpoints, real auth/CSRF/HMAC and DML DB login; only synthetic session files. */
-function ww_http(PDO $pdo, array $config, array $base, callable $installCloseNoAction): void {
+function ww_http(PDO $pdo, array $config, array $base, callable $installCloseNoAction, callable $grantCloseNoAction): void {
     $dir=sys_get_temp_dir().'/safeharbor-workflow-http-'.bin2hex(random_bytes(8)); $process=null;
     try {
         foreach (['lib','config','public/api/svc','sessions'] as $part) mkdir($dir.'/'.$part,0700,true);
@@ -123,20 +123,43 @@ function ww_http(PDO $pdo, array $config, array $base, callable $installCloseNoA
         ww_check($code===200 && ww_same(json_decode($result,true),array_replace($accepted,['replayed'=>true])),'HTTP lost-response replay preserves original proof');
         ww_check($send('/api/westy_workflow_grant.php',json_encode(array_replace($grant,['action'=>'cancel'])),$headers)[0]===409,'HTTP cancellation cannot reverse consumption');
         $claim = array_replace($base,['event_key'=>ww_key(8210),'workflow_key'=>ww_key(8211),'alert_key'=>'alert:8212']);
-        ww_send($pdo,$config['westy_workflow'],$claim);
+        $claimed = ww_send($pdo,$config['westy_workflow'],$claim);
         $close = ww_close_request($claim,8213,time());
         $before = ww_snapshot($pdo);
         $bad = ['X-8W-Service: milepost-workflow','X-8W-Timestamp: '.time(),'X-8W-Signature: '.str_repeat('0',64)];
         ww_check($send('/api/svc/westy_workflow.php',json_encode($close),$bad)[0]===401,'wrong close_no_action signature refused');
-        [$code,$result] = $signed($close);
-        ww_check($code===422 && json_decode($result,true)===['ok'=>false,'error'=>'invalid_action'],
-            'a signed close on pre-041 schema gets exactly the old unknown-action response');
-        [$code,$result] = $signed(array_replace($close,['summary'=>'']));
-        ww_check($code===422 && json_decode($result,true)===['ok'=>false,'error'=>'invalid_action'],
-            'pre-041 validation also matches unknown-action precedence on malformed close facts');
-        ww_check($signed(array_replace($claim,['action'=>'status']))[0]===200 && ww_snapshot($pdo)===$before,
-            'missing capability leaves status usable and closure writes nothing');
+        [$code,$result] = $signed(array_replace($claim,['action'=>'status']));
+        ww_check($code===409 && json_decode($result,true)===['ok'=>false,'error'=>'event_key_conflict'],
+            'status cannot reuse the receipted claim key for a different body');
+        $checkUnavailable = static function(string $phase,int $statusEvent) use ($pdo,$signed,$claim,$claimed,$close,$before):void {
+            [$code,$result] = $signed($close);
+            ww_check($code===422 && json_decode($result,true)===['ok'=>false,'error'=>'invalid_action'],
+                "$phase: signed close gets the unknown-action response");
+            [$code,$result] = $signed(array_replace($close,['summary'=>'']));
+            ww_check($code===422 && json_decode($result,true)===['ok'=>false,'error'=>'invalid_action'],
+                "$phase: unknown-action refusal precedes validation of malformed close facts");
+            $status = array_replace($claim,['action'=>'status','event_key'=>ww_key($statusEvent)]);
+            [$code,$result] = $signed($status);
+            $read = json_decode($result,true,32,JSON_THROW_ON_ERROR);
+            ww_check($code===200 && $read['action']==='status' && $read['event_key']===$status['event_key']
+                && $read['ticket_id']===$claimed['ticket_id'] && $read['workflow_key']===$claim['workflow_key']
+                && $read['state']==='working' && $read['version']===$claimed['version'] && $read['receipt_id']===null && $read['replayed']===false,
+                "$phase: fresh status reads the claimed workflow (HTTP $code)");
+            ww_check(ww_snapshot($pdo)===$before,"$phase: refusals and status leave every workflow snapshot row unchanged");
+        };
+        $checkUnavailable('Before migration 041',8214);
         $installCloseNoAction();
+        $checkUnavailable('Before the runtime EXECUTE grant',8215);
+        // The earlier v2 resume was a real legacy write before 041. Its workflow stays writable without the new grant.
+        $progress = array_replace($base,['action'=>'progress','event_key'=>ww_key(8216),'workflow_key'=>$resume['workflow_key'],
+            'alert_key'=>$resume['alert_key'],'expected_version'=>$accepted['version'],'summary'=>'Continuing the original investigation.']);
+        [$code,$result] = $signed($progress);
+        $advanced = json_decode($result,true,32,JSON_THROW_ON_ERROR);
+        ww_check($code===200 && $advanced['action']==='progress' && $advanced['replayed']===false
+            && $advanced['receipt_id']===$progress['event_key'] && $advanced['version']===$accepted['version']+1,
+            'ordinary signed progress commits a fresh receipt without the new EXECUTE grant');
+        $before = ww_snapshot($pdo);
+        $grantCloseNoAction();
         ww_check($send('/api/svc/westy_workflow.php',json_encode($close),$bad)[0]===401 && ww_snapshot($pdo)===$before,
             'enabling the action does not admit a bad signature');
         [$code,$result] = $signed($close);
@@ -268,21 +291,23 @@ try {
         $pdo->query('SELECT * FROM coastmark_time_export_receipts ORDER BY id')->fetchAll(PDO::FETCH_ASSOC),
     ];
     $priorExports = $exportHistory();
-    ww_http($pdo,$httpConfig,$p,static function() use($pdo,$runtime,$database,$runtimeName,$noActionMigration):void {
+    $installCloseNoAction = static function() use($pdo,$runtime,$noActionMigration):void {
         ww_sql($pdo,$noActionMigration);
+        westy_workflow_schema_ready($pdo,'close_no_action');
         ww_error(fn()=>westy_workflow_schema_ready($runtime,'close_no_action'),'invalid_action','DML without the dedicated health grant refuses the new action');
+    };
+    $grantCloseNoAction = static function() use($pdo,$runtime,$database,$runtimeName):void {
         $pdo->exec("GRANT EXECUTE ON FUNCTION `$database`.westy_close_no_action_schema_health TO '$runtimeName'@'%'");
         westy_workflow_schema_ready($runtime,'close_no_action');
         westy_workflow_resume_schema_ready($runtime);
-    });
+    };
+    ww_http($pdo,$httpConfig,$p,$installCloseNoAction,$grantCloseNoAction);
     $noAction = ww_no_action_cases($pdo,$settings,$p);
     $closedTicket = (int)$noAction['ticket_id'];
     $closedRun = (int)$noAction['id'];
     $before041 = ww_snapshot($pdo);
     ww_sql($pdo,$noActionMigration);
-    $pdo->exec("GRANT EXECUTE ON FUNCTION `$database`.westy_close_no_action_schema_health TO '$runtimeName'@'%'");
-    westy_workflow_schema_ready($runtime,'close_no_action');
-    westy_workflow_resume_schema_ready($runtime);
+    $grantCloseNoAction();
     ww_check(ww_snapshot($pdo)===$before041,'041 replay preserves all rows including the new receipt and earlier handbacks');
     [$newGrant,$newResume] = ww_human_case($pdo,$settings,$p,8220);
     westy_workflow_grant_action($runtime,1,1,$newGrant);
