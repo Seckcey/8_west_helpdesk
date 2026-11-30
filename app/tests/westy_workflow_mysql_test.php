@@ -83,7 +83,8 @@ function ww_http(PDO $pdo, array $config, array $base, callable $installCloseNoA
             $target=$dir.'/lib/'.substr($file->getPathname(),strlen($source)+1);
             $file->isDir() ? mkdir($target,0700,true) : copy($file->getPathname(),$target);
         }
-        foreach (['api/westy_workflow_grant.php','api/svc/westy_workflow.php'] as $file) copy(__DIR__.'/../public/'.$file,$dir.'/public/'.$file);
+        foreach (['api/westy_workflow_grant.php','api/svc/westy_workflow.php','api/svc/westy_device_ownership.php'] as $file)
+            copy(__DIR__.'/../public/'.$file,$dir.'/public/'.$file);
         file_put_contents($dir.'/config/config.php','<?php return '.var_export($config,true).';');
         $csrf=bin2hex(random_bytes(32)); $session=bin2hex(random_bytes(16));
         file_put_contents($dir.'/sessions/sess_'.$session,'user_id|i:1;tenant_id|i:1;csrf|s:64:"'.$csrf.'";');
@@ -167,6 +168,15 @@ function ww_http(PDO $pdo, array $config, array $base, callable $installCloseNoA
         ww_check($code===200 && $closed['state']==='closed_no_action' && $closed['version']===2,'published endpoint closes using the signed v1 envelope');
         [$code,$result] = $signed($close);
         ww_check($code===200 && ww_same(json_decode($result,true),array_replace($closed,['replayed'=>true])),'HTTP retry returns the frozen closure');
+        ww_closed_device_ownership($pdo,$config['westy_workflow'],$base,$closed,static function(array $request) use ($send,$config): array {
+            $path = '/api/svc/westy_device_ownership.php';
+            $raw = json_encode($request,JSON_THROW_ON_ERROR);
+            $ts = (string)time();
+            $signature = hash_hmac('sha256',"safeharbor-westy-device-ownership-v1\nPOST\n$path\n$ts\n".$raw,$config['westy_workflow']['hmac_secret']);
+            [$code,$body] = $send($path,$raw,['X-8W-Service: milepost-workflow','X-8W-Timestamp: '.$ts,'X-8W-Signature: '.$signature]);
+            ww_check($code===200,"signed device ownership must return the batch (HTTP $code)");
+            return json_decode($body,true,32,JSON_THROW_ON_ERROR);
+        });
     } finally {
         if (is_resource($process)) { proc_terminate($process); proc_close($process); }
         if (is_dir($dir)) {

@@ -18,6 +18,18 @@ Inside one read-only transaction the endpoint locks tenant, active service ident
 
 The response echoes the request key and returns ordered exact workflow/customer/alert/ticket identifiers, current version, workflow state and ticket status under `contract: westy-device-ownership-v1`. It creates no receipt, message, billing event or ticket/workflow update. Transport failure or an incomplete response cannot authorize a repair.
 
+`state` reports the current workflow state and can be `working`, `needs_human`, `human_owned`, `resolved`, or `closed_no_action`. `ticket_status` reports the ticket's current status. A valid batch containing a no-action closure returns HTTP 200 with that workflow in `states`.
+
+| Staff or workflow event | `state` | `ticket_status` | Holds the computer for this workflow |
+|---|---|---|---|
+| Westy closes the ticket after a read-only check | `closed_no_action` | `resolved` | No |
+| Staff edit that ticket or add a note while it stays resolved | `closed_no_action` | `resolved` | No |
+| Staff reopen that ticket as Open | `closed_no_action` | `open` | No |
+| Westy closes the ticket after a verified repair | `resolved` | `resolved` | No |
+| Staff reopen the verified repair as Open | `human_owned` | `open` | Yes |
+
+If staff select In progress or Waiting, `ticket_status` is `in_progress` or `waiting` respectively. The no-action workflow keeps its final state and version through later edits. Milepost treats it as finished for customer-portal operations and desktop execution. Other workflows in the same batch can still hold the computer.
+
 Milepost interprets an unresolved `human_owned` or `working` case as an active repair hold. Historical closed-session `needs_human` records alone do not hold repairs. A technician deliberately resolving the ticket after finishing work ends the active case hold without rewriting its workflow history. The customer then reviews the exact proposed action again; an expired preview needs a new preview. Fixed health checks remain available unless actual unresolved execution, identity, maintenance or capability restrictions prevent them.
 
 The desktop UI include and conversation event are integration seams for the separate desktop feature. They carry only the current validated conversation and exact latest completed operation key. A desktop resume reuses the original turn and existing SSE renderer, refuses concurrent streaming or a different/latest pending turn, and never reposts a user message or retries an uncertain resume. Authorization remains server-side and in the companion.

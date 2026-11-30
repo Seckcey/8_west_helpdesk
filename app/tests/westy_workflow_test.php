@@ -440,6 +440,45 @@ function ww_no_action_workers(PDO $pdo, array $run): void {
     ww_check((int)$count->fetchColumn()===0,'workers leave no time entry to approve or export to a draft invoice');
 }
 
+/** Read both kinds of closed workflow as one device batch, before and after staff change the tickets. */
+function ww_closed_device_ownership(PDO $pdo, array $settings, array $base, array $closed, callable $read): void {
+    $repairClaim = array_replace($base,['event_key'=>ww_key(8400),'workflow_key'=>ww_key(8401),'alert_key'=>'alert:8402']);
+    $claimed = ww_send($pdo,$settings,$repairClaim);
+    $now = gmdate('Y-m-d\TH:i:s\Z');
+    $repair = ww_send($pdo,$settings,array_replace($repairClaim,[
+        'action'=>'resolve','event_key'=>ww_key(8403),'expected_version'=>$claimed['version'],'summary'=>'Verified original alert recovery.',
+        'verification_method'=>'agent_job_and_alert_recovery','evidence_sha256'=>str_repeat('b',64),'job_id'=>8402,
+        'job_completed_at'=>$now,'alert_resolved_at'=>$now,'occurred_at'=>$now,
+    ]));
+    $identity = static fn(array $row): array => ['workflow_key'=>$row['workflow_key'],'customer_id'=>$row['customer_id'],
+        'alert_key'=>$row['alert_key'],'ticket_id'=>(int)$row['ticket_id']];
+    $workflows = [$identity($closed)+['expected_version'=>(int)$closed['version']],$identity($repair)+['expected_version'=>$repair['version']]];
+    $check = static function(int $key, array $states, string $scenario) use ($pdo,$read,$base,$workflows): void {
+        $request = ['schema_version'=>1,'request_key'=>ww_key($key),'tenant_slug'=>$base['tenant_slug'],'workflows'=>$workflows];
+        $before = ww_snapshot($pdo);
+        $expected = ['ok'=>true,'contract'=>'westy-device-ownership-v1','request_key'=>$request['request_key'],'states'=>$states];
+        ww_check(ww_same($read($request),$expected),"device ownership reports both exact workflow and ticket states $scenario");
+        ww_check(ww_snapshot($pdo)===$before,"device ownership writes nothing $scenario");
+    };
+    $noAction = $identity($closed)+['version'=>(int)$closed['version'],'state'=>'closed_no_action','ticket_status'=>'resolved'];
+    $repaired = $identity($repair)+['version'=>$repair['version'],'state'=>'resolved','ticket_status'=>'resolved'];
+    $check(8404,[$noAction,$repaired],'immediately after closure');
+
+    $pdo->prepare("UPDATE tickets SET priority='urgent' WHERE tenant_id=1 AND id=?")->execute([$closed['ticket_id']]);
+    $pdo->prepare("INSERT INTO messages(ticket_id,author_name,kind,body) VALUES(?,'Technician','note','Reviewed the finding.')")->execute([$closed['ticket_id']]);
+    $check(8405,[$noAction,$repaired],'after a staff edit and note');
+
+    $setStatus = $pdo->prepare('UPDATE tickets SET status=?,resolved_at=NULL WHERE tenant_id=1 AND id IN (?,?)');
+    $repaired['state'] = 'human_owned';
+    $repaired['version']++;
+    foreach (['open','in_progress','waiting'] as $index=>$status) {
+        $setStatus->execute([$status,$closed['ticket_id'],$repair['ticket_id']]);
+        $noAction['ticket_status'] = $status;
+        $repaired['ticket_status'] = $status;
+        $check(8406+$index,[$noAction,$repaired],"when the reopened tickets are $status");
+    }
+}
+
 if (!$mysql) {
     // A new closure stays optional even when 025/v2 are healthy and usable.
     ww_error(fn()=>ww_send($pdo,$settings,$close),'invalid_action','absent close migration is an unknown action');
@@ -447,6 +486,10 @@ if (!$mysql) {
     $malformed = json_encode(array_replace($close,['verification_method'=>'wrong']));
     ww_error(fn()=>westy_workflow_request($malformed,null,$unavailable),'invalid_action','old-schema HTTP validation refuses the action before its evidence');
     $pdo->sqliteCreateFunction('westy_close_no_action_schema_health', static fn():int=>1, 0);
+    // Model 041 preserving the terminal state and version when a 025 staff takeover trigger fires.
+    $pdo->exec("CREATE TRIGGER no_action_staff_takeover BEFORE UPDATE OF state ON westy_workflows
+        WHEN OLD.state='closed_no_action' AND NEW.state='human_owned' AND NEW.version=OLD.version+1
+        BEGIN SELECT RAISE(IGNORE); END");
     $pdo->sqliteCreateFunction('westy_work_log_schema_health', static fn():int=>0, 0);
     $noAction = ww_no_action_cases($pdo,$settings,$p);
     $pdo->sqliteCreateFunction('westy_work_log_schema_health', static fn():int=>1, 0);
@@ -454,5 +497,10 @@ if (!$mysql) {
     $pdo->exec('CREATE TABLE westy_workflow_log_state(tenant_id INTEGER,workflow_id INTEGER,log_sha256 TEXT,log_sealed_seq INTEGER,qa_state TEXT,qa_reason TEXT,updated_at TEXT);
         CREATE TABLE westy_workflow_v4_receipts(tenant_id INTEGER,workflow_id INTEGER,action TEXT,event_key TEXT,request_sha256 TEXT,response_json TEXT)');
     ww_no_action_workers($pdo,$noAction);
+    require_once __DIR__.'/../lib/westy_device_ownership.php';
+    ww_closed_device_ownership($pdo,$settings,$p,$noAction,static function(array $request) use ($pdo,$settings): array {
+        $parsed = westy_device_ownership_request(json_encode($request,JSON_THROW_ON_ERROR));
+        return westy_device_ownership_receive($pdo,$settings,$parsed);
+    });
 }
 echo 'PASS ' . $checks . ' Westy workflow checks (' . $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) . ").\n";
