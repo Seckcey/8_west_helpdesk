@@ -202,6 +202,14 @@ try {
     ksort($byOwner);
     reports_check($byOwner === ['11' => 2, '12' => 2, 'nobody' => 3, 'nobody (Westy)' => 2],
         'a ticket the assistant resolved counts as resolved by Westy, whatever its workflow says now; one it handed over, one a person now owns, and one a person resolved again do not');
+    $pdo->beginTransaction();
+    $ticket->execute([23,1,null,'resolved',$at(90),$at(10),$at(5),null]);
+    $closed->execute([23,'closed_no_action',$at(10)]);
+    $resolved->execute([1,$at(30*$day)]);
+    $closures = array_filter($resolved->fetchAll(), static fn(array $row):bool=>$row['assignee_id']===null && (int)$row['westy_held']===1);
+    reports_check(count($closures)===1 && (int)array_values($closures)[0]['n']===$byOwner['nobody (Westy)']+1,
+        'one no-action closure adds exactly one closed ticket to Westy in the actual period report');
+    $pdo->rollBack();
     $out = report_outcomes($rows, $now);
     $rule = service_goal_response_attainment($pdo, 1, 30, $now);
     reports_check($rule === ['n' => 11, 'met' => 5, 'pct' => 45]

@@ -9,7 +9,11 @@
 declare(strict_types=1);
 
 final class TimeEntryValidationException extends InvalidArgumentException {}
-final class TimeEntryConflictException extends RuntimeException {}
+class TimeEntryConflictException extends RuntimeException {}
+final class TimeEntryClosedNoActionException extends TimeEntryConflictException
+{
+    public const MESSAGE = 'This ticket was closed without action and cannot receive time entries. Log the work on a new ticket.';
+}
 final class TimeEntryNotFoundException extends RuntimeException {}
 final class TimeEntryForbiddenException extends RuntimeException {}
 
@@ -126,6 +130,9 @@ function time_entry_create(PDO $pdo, int $tenantId, int $actorUserId, array $inp
             'pending',
         ]);
     } catch (PDOException $error) {
+        if (time_entry_error_contains($error, 'No time for a no-action closure')) {
+            throw new TimeEntryClosedNoActionException(TimeEntryClosedNoActionException::MESSAGE, 0, $error);
+        }
         // A concurrent retry can win the unique (tenant_id, entry_key) race.
         // Re-read and compare every stored fact; unrelated constraint failures
         // remain real faults and are never disguised as successful replays.

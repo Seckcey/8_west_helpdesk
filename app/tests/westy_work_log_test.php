@@ -107,6 +107,9 @@ wl_check(westy_work_log_timeline([])==='' && westy_work_log_timeline([],hasWorkf
 wl_check(!str_contains($staff,'sealed') && !str_contains($staff,'QA:'), 'local steps without a workflow show only their history');
 $pending = 'Not sealed yet. The log is sealed when the case ends.';
 $mirror = array_replace($malicious,['source'=>'milepost','actor_key'=>'milepost-user:1']);
+$readOnlyLog = westy_work_log_timeline([$mirror],hasWorkflow:true,closedNoAction:true);
+wl_check(str_contains($readOnlyLog,'&lt;script&gt;') && !str_contains($readOnlyLog,$pending)
+    && !str_contains($readOnlyLog,'QA:'), 'read-only closure retains evidence without awaiting repair QA or a seal');
 foreach ([westy_work_log_timeline([$malicious],hasWorkflow:true), westy_work_log_timeline([$malicious,$mirror])] as $unsealed) {
     wl_check(str_contains($unsealed,$pending) && !str_contains($unsealed,'QA:'), 'workflow or mirrored history shows an unsealed log without a verdict');
 }

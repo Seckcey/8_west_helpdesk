@@ -214,6 +214,21 @@ $firstInput = time_valid_input('timer.20260826.0001', [
     'approval_status' => 'approved',
 ]);
 $first = time_entry_create($pdo, 1, 1, $firstInput);
+// The MySQL workflow suite exercises the real guard on inserts and ticket moves.
+// Here each application entry point must surface that guard as the normal HTTP 409.
+$pdo->exec("INSERT INTO tickets VALUES(410,1,10,'Closed after a read-only check');
+    CREATE TRIGGER no_action_time BEFORE INSERT ON time_entries WHEN NEW.ticket_id=410
+    BEGIN SELECT RAISE(ABORT,'No time for a no-action closure'); END");
+foreach (TIME_ENTRY_APP_SOURCES as $source) {
+    $input = time_valid_input('no-action.'.$source.'.0001', ['ticket_id'=>410,'source'=>$source]);
+    if ($source==='suggestion') { $input['started_at']=null; $input['ended_at']=null; }
+    time_expect_exception($source.' cannot record time on a no-action closure', TimeEntryConflictException::class,
+        fn()=>time_entry_create($pdo,1,1,$input), 'closed without action');
+    time_expect_exception($source.' gives permanent new-ticket guidance on the first attempt', TimeEntryClosedNoActionException::class,
+        fn()=>time_entry_create($pdo,1,1,$input), 'This ticket was closed without action and cannot receive time entries. Log the work on a new ticket.');
+}
+time_check('refused entries create no billable or nonbillable time',
+    (int)$pdo->query('SELECT COUNT(*) FROM time_entries WHERE tenant_id=1 AND ticket_id=410')->fetchColumn()===0);
 time_check('new time is pending only', $first['approval_status'] === 'pending');
 time_check('ticket derives tenant client and actor',
     $first['tenant_id'] === 1

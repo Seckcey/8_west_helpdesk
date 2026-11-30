@@ -144,6 +144,7 @@ function ticket_row(array $t, bool $linkWrap = true, string $from = '', bool $wi
     // so the card layout can make room for the chip without :has().
     $replied = ($t['last_kind'] ?? '') === 'client' && !empty($t['first_response_at']) && ($t['status'] ?? '') !== 'resolved';
     return '<a href="' . $url . '" class="trow' . ($replied ? ' trow-replied' : '') . '" data-ticket-id="' . (int)$t['id'] . '" data-status="' . h($t['status']) . '" data-priority="' . h($t['priority']) . '"'
+        . (!empty($t['closed_no_action']) ? ' data-time-refusal="' . h(TimeEntryClosedNoActionException::MESSAGE) . '"' : '')
         . ' data-owner="' . (!empty($t['assignee_id']) ? (int)$t['assignee_id'] : '') . '" role="row">'
         . '<span class="trow-pri">' . priority_glyph($t['priority']) . '</span>'
         . '<span class="trow-num">#' . (int)$t['id'] . '</span>'

@@ -35,7 +35,7 @@ $counts->execute([$tid, $since, $tid, $before, $since, $tid, $since, $tid, $befo
 $c = $counts->fetch();
 
 // A ticket no person owns that the assistant is working is Westy's, by the queue's own rule. One
-// the assistant resolved itself stays Westy's in the period's numbers.
+// the assistant closed, including a read-only no-action closure, stays Westy's in the period's ticket count.
 $westyRule = queue_facts(db())['{westy}'];
 $westyOwned = report_westy_owned_sql($westyRule);
 

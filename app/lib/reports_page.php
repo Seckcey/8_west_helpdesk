@@ -126,10 +126,10 @@ function report_outcomes(array $rows, int $now): array
  * assistant that resolved it. A ticket a person owns is that person's. Where the workflow table does
  * not exist yet ($held is the queue's "never"), no ticket is.
  *
- * "The assistant resolved it" is read from a fact that later work on the ticket cannot change: the
+ * Both verified repairs and read-only no-action closures count as closed tickets here. The
  * workflow's closed time equals the ticket's resolved time. Both use one clock reading in the
  * transaction that resolves the ticket (lib/westy_workflow.php). The takeover triggers retain that
- * closed time, but any later ticket change, note or reply changes the workflow state to "human_owned".
+ * closed time. Later human work can change a repair's workflow state to "human_owned".
  * The current workflow state is therefore not closure evidence. A ticket a
  * person reopens and resolves again gets a new resolved time, and is then no longer Westy's.
  */

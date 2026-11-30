@@ -202,13 +202,18 @@
         if (sla) sla.innerHTML = r.sla;
       }
       if (typeof r.status === "string" && $("#thread")) paintTicketStatus(r.status);
+      if (r.time_entry_refusal) showTimeRefusal(id, r.time_entry_refusal);
       const workflow = $(".westy-workflow-card");
-      if (workflow) {
-        workflow.dataset.workflowState = "human_owned";
-        $("#westy-workflow-title", workflow).textContent = "A technician owns this ticket";
-        $("p", workflow).textContent = "The ticket was changed by a technician. Westy cannot close it automatically.";
-        $(".westy-workflow-actions [data-action]", workflow)?.remove();
-        $("[data-workflow-grant='create']", workflow)?.remove();
+      if (workflow && workflow.dataset.workflowState !== "closed_no_action") {
+        if (typeof r.closed_workflow_card === "string") {
+          workflow.outerHTML = r.closed_workflow_card;
+        } else {
+          workflow.dataset.workflowState = "human_owned";
+          $("#westy-workflow-title", workflow).textContent = "A technician owns this ticket";
+          $("p", workflow).textContent = "The ticket was changed by a technician. Westy cannot close it automatically.";
+          $(".westy-workflow-actions [data-action]", workflow)?.remove();
+          $("[data-workflow-grant='create']", workflow)?.remove();
+        }
       }
       return true;
     } catch (e) {
@@ -582,6 +587,48 @@
     writeTimer(null);
     return true;
   }
+
+  function ticketTimeRefusal(id, timer = readTimer()) {
+    const suggestion = document.querySelector(`.sugg-row[data-ticket-id="${Number(id)}"]`);
+    return ticketFieldHolder(id)?.dataset.timeRefusal || suggestion?.dataset.timeRefusal
+      || (timer && String(timer.ticketId) === String(id) ? timer.timeRefusal : "") || "";
+  }
+
+  // Keep the measured duration until the technician discards it. A permanent
+  // refusal is neither a successful time receipt nor a retryable submission.
+  function retainRefusedTimer(t, message) {
+    if (message && t.timeRefusal !== message) {
+      t = { ...t, state: "stopped", endedAt: t.endedAt || Date.now(), timeRefusal: message };
+      writeTimer(t);
+    }
+    return t;
+  }
+
+  function paintTimeRefusal(id, message) {
+    const holder = ticketFieldHolder(id);
+    if (holder) holder.dataset.timeRefusal = message;
+    if (holder && holder.id === "thread") {
+      $("#timer-btn")?.replaceWith(make("span", "rail-note", message));
+      $("#timer-log-chip")?.replaceWith(make("p", "reply-hint", message));
+      $$("#reply-form input[id^='f-timer-']").forEach(input => input.remove());
+    }
+    const suggestion = document.querySelector(`.sugg-row[data-ticket-id="${Number(id)}"]`);
+    if (suggestion) {
+      suggestion.dataset.timeRefusal = message;
+      $(".sugg-accept", suggestion)?.remove();
+      const reason = $(".sugg-reason", suggestion);
+      if (reason) reason.textContent = message;
+    }
+  }
+
+  function showTimeRefusal(id, message) {
+    paintTimeRefusal(id, message);
+    const t = readTimer();
+    if (t && String(t.ticketId) === String(id)) retainRefusedTimer(t, message);
+    paintTimer();
+    paintLegacyTimer();
+  }
+
   function fmt(total) {
     const m = Math.floor(total / 60), s = total % 60, h = Math.floor(m / 60);
     return h > 0
@@ -590,14 +637,18 @@
   }
 
   function paintTimer() {
-    const t = readTimer();
+    let t = readTimer();
+    if (t) {
+      t = retainRefusedTimer(t, ticketTimeRefusal(t.ticketId, t));
+      if (t.timeRefusal) paintTimeRefusal(t.ticketId, t.timeRefusal);
+    }
     const widget = $("#timer-widget");
     if (widget) {
       if (t) {
         widget.classList.toggle("timer-on", t.state === "active");
         widget.classList.toggle("timer-stopped", t.state === "stopped");
         widget.classList.remove("timer-idle");
-        widget.innerHTML = `<span class="tw-dot${t.state === "active" ? " pulse" : ""}"></span><span class="tw-clock">${fmt(timerElapsed(t))}</span><span class="tw-ticket">#${t.ticketId}</span>${t.state === "stopped" ? '<span class="tw-retry">Retry</span>' : ""}`;
+        widget.innerHTML = `<span class="tw-dot${t.state === "active" ? " pulse" : ""}"></span><span class="tw-clock">${fmt(timerElapsed(t))}</span><span class="tw-ticket">#${t.ticketId}</span>${t.state === "stopped" && !t.timeRefusal ? '<span class="tw-retry">Retry</span>' : ""}`;
       } else {
         widget.classList.remove("timer-on");
         widget.classList.remove("timer-stopped");
@@ -609,7 +660,8 @@
       clock.setAttribute("aria-hidden", "true");
       clock.innerHTML = '<svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="10" r="7.5"/><path d="M10 5.5V10l3 2" stroke-linecap="round"/></svg>';
       widget.prepend(clock);
-      widget.setAttribute("aria-label", t ? `Time: ${fmt(timerElapsed(t))}${t.state === "stopped" ? ", not logged yet; retry" : ", running"}` : "Time: no timer running");
+      const timerStatus = t?.timeRefusal || (t?.state === "stopped" ? "not logged yet; retry" : "running");
+      widget.setAttribute("aria-label", t ? `Time: ${fmt(timerElapsed(t))}, ${timerStatus}` : "Time: no timer running");
     }
     // Time page card
     const card = $("#timer-card");
@@ -619,12 +671,12 @@
       const discard = $("#timer-discard");
       if (t) {
         $("#timer-title").innerHTML = `${t.state === "active" ? "Timing" : "Stopped locally"} <a class="link" href="/ticket.php?id=${t.ticketId}">#${t.ticketId} ${t.subject ? escapeHtml(t.subject) : ""}</a>`;
-        $("#timer-sub").textContent = t.state === "active"
+        $("#timer-sub").textContent = t.timeRefusal || (t.state === "active"
           ? "Running locally — it is not logged until the server confirms."
-          : "Not logged yet — retry safely when your connection is ready.";
+          : "Not logged yet — retry safely when your connection is ready.");
         $("#timer-clock").textContent = fmt(timerElapsed(t));
         if (stop) {
-          stop.hidden = false;
+          stop.hidden = !!t.timeRefusal;
           stop.disabled = timerSubmissionInFlight;
           stop.textContent = t.state === "active" ? "Stop and log" : (timerSubmissionInFlight ? "Logging" : "Retry logging");
         }
@@ -661,10 +713,16 @@
 
   function startTimer(ticketId, subject) {
     const current = readTimer();
+    const refusal = ticketTimeRefusal(ticketId, current);
+    if (refusal) { toast(refusal); return; }
     if (current) {
-      toast(current.state === "active"
-        ? `Timer already running on #${current.ticketId}. Stop it before starting another.`
-        : `Time for #${current.ticketId} is saved locally. Retry or discard it first.`);
+      if (current.timeRefusal) {
+        toast(`Your stopped time for #${current.ticketId} is on the Time page. Note its duration and discard that timer before starting another.`);
+      } else {
+        toast(current.state === "active"
+          ? `Timer already running on #${current.ticketId}. Stop it before starting another.`
+          : `Time for #${current.ticketId} is saved locally. Retry or discard it first.`);
+      }
       return;
     }
     writeTimer({
@@ -741,6 +799,11 @@
       paintTimer();
       if (page === "time") setTimeout(() => location.reload(), 500);
     } catch (error) {
+      if (error.status === 409 && error.code === "ticket_closed_no_action") {
+        showTimeRefusal(t.ticketId, error.message);
+        toast(error.message);
+        return;
+      }
       const detail = error instanceof Error && error.message && !error.message.startsWith("API ")
         ? " " + error.message + " Retry or discard it."
         : " Retry logging when you're online, or discard it.";
@@ -754,6 +817,8 @@
   async function stopTimer() {
     let t = readTimer();
     if (!t) return;
+    const refusal = ticketTimeRefusal(t.ticketId, t);
+    if (refusal) { showTimeRefusal(t.ticketId, refusal); toast(refusal); return; }
     if (t.state === "active") {
       t = { ...t, state: "stopped", endedAt: Date.now() };
       writeTimer(t);
@@ -777,17 +842,23 @@
     const legacy = readLegacyTimer();
     panel.hidden = !legacy;
     if (!legacy) return;
+    const refusal = ticketTimeRefusal(legacy.ticketId);
     const message = $("#legacy-timer-message");
     if (message) {
-      message.textContent = `Older unassigned timer on #${Number(legacy.ticketId)}: ${fmt(timerElapsed(legacy))}. Claim it only if you started it.`;
+      message.textContent = `Older unassigned timer on #${Number(legacy.ticketId)}: ${fmt(timerElapsed(legacy))}. ${refusal || "Claim it only if you started it."}`;
     }
     const claim = $("#legacy-timer-claim");
-    if (claim) claim.disabled = !!readTimer();
+    if (claim) {
+      claim.hidden = !!refusal;
+      claim.disabled = !!readTimer();
+    }
   }
 
   function claimLegacyTimer() {
     const legacy = readLegacyTimer();
     if (!legacy) { paintLegacyTimer(); return; }
+    const refusal = ticketTimeRefusal(legacy.ticketId);
+    if (refusal) { toast(refusal); paintLegacyTimer(); return; }
     if (readTimer()) {
       toast("Finish or discard your current timer before claiming the older one.");
       return;
@@ -1387,10 +1458,12 @@
       act("Set priority", ["p"], () => openFieldMenu("priority", id, row)),
     );
     const timer = readTimer();
-    if (timer && String(timer.ticketId) === String(id)) {
-      items.push(act(timer.state === "active" ? "Stop timer and log time" : "Retry logging time", ["e"], stopTimer));
-    } else {
-      items.push(act("Start timer", ["e"], () => startTimer(id)));
+    if (!ticketTimeRefusal(id, timer)) {
+      if (timer && String(timer.ticketId) === String(id)) {
+        items.push(act(timer.state === "active" ? "Stop timer and log time" : "Retry logging time", ["e"], stopTimer));
+      } else {
+        items.push(act("Start timer", ["e"], () => startTimer(id)));
+      }
     }
     if (!row && composer) {
       items.push(act("Reply", ["r"], () => composer.focus("reply")), act("Add internal note", ["n"], () => composer.focus("note")));
@@ -1841,7 +1914,12 @@
         toast(r.toast || "Logged");
         rowEl.remove();
         setTimeout(() => location.reload(), 700);
-      } catch {
+      } catch (error) {
+        if (error.status === 409 && error.code === "ticket_closed_no_action") {
+          showTimeRefusal(rowEl.dataset.ticketId, error.message);
+          toast(error.message);
+          return;
+        }
         accept.disabled = false;
         toast("Couldn't log that — the suggestion is still here to retry.");
       }
@@ -2636,7 +2714,7 @@
     function paintChip() {
       if (!chip || !ticketId) return;
       const t = readTimer();
-      const on = t && String(t.ticketId) === String(ticketId);
+      const on = t && String(t.ticketId) === String(ticketId) && !ticketTimeRefusal(ticketId, t);
       chip.hidden = !on;
       if (on && chipText) chipText.textContent = (t.state === "stopped" ? "log saved " : "log ") + timerMinutes(t) + "m";
     }
@@ -2656,7 +2734,7 @@
         return;
       }
       let t = readTimer();
-      if (!t || String(t.ticketId) !== String(ticketId) || !minutesInput || !entryKeyInput || !startedAtInput || !endedAtInput || !workedAtInput) return;
+      if (!t || String(t.ticketId) !== String(ticketId) || ticketTimeRefusal(ticketId, t) || !minutesInput || !entryKeyInput || !startedAtInput || !endedAtInput || !workedAtInput) return;
       if (t.state === "stopped" && t.submission) {
         event.preventDefault();
         toast("Retry or discard the saved time before sending another message.");

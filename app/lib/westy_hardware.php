@@ -132,7 +132,7 @@ function westy_hardware_unresolved(array $scope): void
 {
     if (!in_array($scope['ticket']['status'],['open','in_progress','waiting'],true)
         || $scope['ticket']['resolved_at'] !== null || $scope['ticket']['merged_into_id'] !== null
-        || $scope['run']['state'] === 'resolved' || $scope['run']['closed_at'] !== null) throw new WestyWorkflowConflict('unresolved_original_ticket_required');
+        || in_array($scope['run']['state'], ['resolved','closed_no_action'], true) || $scope['run']['closed_at'] !== null) throw new WestyWorkflowConflict('unresolved_original_ticket_required');
 }
 
 /** Local transaction only. Every observation is retained; one notice per decision. */

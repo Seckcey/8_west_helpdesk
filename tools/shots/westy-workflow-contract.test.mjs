@@ -10,6 +10,10 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const JS = await readFile(path.join(ROOT, 'app/public/assets/js/app.js'), 'utf8');
 const CSS = await readFile(path.join(ROOT, 'app/public/assets/css/app.css'), 'utf8');
 const card = execFileSync('php', ['-r', `require $argv[1]; echo westy_workflow_card(['ticket_id'=>42,'workflow_key'=>'22222222-2222-4222-8222-222222222222','state'=>'working','summary'=>'Waiting for a technician to approve the repair.']);`, path.join(ROOT, 'app/lib/westy_workflow.php')], { encoding: 'utf8' });
+const closed = execFileSync('php', ['-r', `require $argv[1]; echo westy_workflow_card([
+  'ticket_id'=>42,'workflow_key'=>'22222222-2222-4222-8222-222222222222','state'=>'closed_no_action',
+  'closed_at'=>'2026-11-30 01:00:00','summary'=>'The check found the expected setting.']);`,
+  path.join(ROOT, 'app/lib/westy_workflow.php')], { encoding: 'utf8' });
 const PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Safeharbor workflow contract</title><style>${CSS}</style></head>
 <body data-active="ticket" data-tenant-id="1" data-user-id="1" data-csrf="fixture"><main style="width:100%;max-width:900px;padding:20px;margin:auto"><div id="toasts"></div><div id="thread" data-ticket-id="42">${card}<span data-assignee>Westy</span>
 <div class="card reply"><form id="reply-form"><input type="hidden" id="composer-mode" value="reply"><div class="composer-tabs"><button type="button" class="composer-tab tab-on" data-mode="reply">Reply</button><button type="button" class="composer-tab" data-mode="note">Internal note</button></div><textarea id="reply-box" placeholder="Write a reply"></textarea><div class="reply-foot"><span id="composer-hint">No client contact is attached. Replies are saved on this ticket.</span><button id="composer-send" type="button">Send</button></div></form></div></div></main><script>${JS}</script></body></html>`;
@@ -37,7 +41,7 @@ for (const width of [1440, 390]) {
   });
 }
 
-async function fixture(t, { width = 1280, failure = false } = {}) {
+async function fixture(t, { width = 1280, failure = false, html = PAGE, actionResult = {} } = {}) {
   const browser = await chromium.launch({ headless: true });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width, height: 844 } });
@@ -47,10 +51,10 @@ async function fixture(t, { width = 1280, failure = false } = {}) {
     if (route.request().url().includes('/api/ticket_action.php')) {
       const body = route.request().postDataJSON();
       assert.deepEqual(body, { id: '42', field: 'assignee', value: 'me' });
-      await route.fulfill({ status: failure ? 409 : 200, contentType: 'application/json', body: JSON.stringify(failure ? { ok: false, error: 'conflict' } : { ok: true, toast: 'Assigned to you', chip: 'In Progress', pri: 'Normal', sla: 'On track', assignee_html: 'Fixture technician' }) });
+      await route.fulfill({ status: failure ? 409 : 200, contentType: 'application/json', body: JSON.stringify(failure ? { ok: false, error: 'conflict' } : { ok: true, toast: 'Assigned to you', chip: 'In Progress', pri: 'Normal', sla: 'On track', assignee_html: 'Fixture technician', ...actionResult }) });
     } else if (route.request().url().includes('/api/')) {
       await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ok: true }) });
-    } else await route.fulfill({ contentType: 'text/html', body: PAGE });
+    } else await route.fulfill({ contentType: 'text/html', body: html });
   });
   await page.goto('http://safeharbor.test/');
   return { page, errors };
@@ -120,6 +124,59 @@ test('confirmed takeover preserves draft and makes human ownership visible', asy
   await page.getByRole('heading', { name: 'A technician owns this ticket' }).waitFor();
   assert.equal(await page.locator('#reply-box').inputValue(), 'Keep this draft.');
   assert.equal(await page.getByRole('button', { name: 'Take over ticket' }).count(), 0);
+  assert.deepEqual(errors, []);
+});
+
+test('a staff edit keeps the read-only closure visible on the ticket', async (t) => {
+  const edit = '<button type="button" class="rail-btn" data-action="assignee" data-id="42">Assign to me</button>';
+  const { page, errors } = await fixture(t, { width: 390, html: PAGE.replace(card, closed + edit) });
+  const workflow = page.locator('.westy-workflow-card');
+  await workflow.getByText('No action was needed. A read-only check found this alert is normal for this computer.').waitFor();
+  assert.equal(await workflow.getByRole('link', { name: 'Review time & billing' }).count(), 0);
+  await page.getByRole('button', { name: 'Assign to me' }).click();
+  await page.getByText('Fixture technician', { exact: true }).waitFor();
+  assert.equal(await workflow.getAttribute('data-workflow-state'), 'closed_no_action');
+  assert.equal(await workflow.getByRole('heading', { name: 'Closed without action' }).count(), 1);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  assert.deepEqual(errors, []);
+});
+
+test('a staff edit on a stale working card shows the recorded no-action closure and keeps the draft', async (t) => {
+  const message = 'This ticket was closed without action and cannot receive time entries. Log the work on a new ticket.';
+  const html = PAGE.replace('</textarea>', '</textarea><label id="timer-log-chip">Log time</label>')
+    .replace('</main>', '<aside aria-label="Details"><button type="button" id="timer-btn" data-id="42">Start timer</button></aside></main>');
+  const { page, errors } = await fixture(t, { html, actionResult: { status: 'resolved', closed_workflow_card: closed, time_entry_refusal: message } });
+  await page.getByPlaceholder('Write a reply').fill('Keep my unfinished note.');
+  await page.getByRole('button', { name: 'Take over ticket', exact: true }).click();
+  await page.getByText('Fixture technician', { exact: true }).waitFor();
+  const workflow = page.locator('.westy-workflow-card');
+  assert.equal(await workflow.getAttribute('data-workflow-state'), 'closed_no_action');
+  assert.equal(await workflow.getByText('The check found the expected setting.').count(), 1);
+  assert.equal(await workflow.getByRole('link', { name: 'Review time & billing' }).count(), 0);
+  assert.equal(await page.locator('#reply-box').inputValue(), 'Keep my unfinished note.');
+  assert.equal(await page.locator('#timer-btn').isVisible(), false);
+  assert.equal(await page.locator('#timer-log-chip').isVisible(), false);
+  await page.locator('#thread').getByText(message, { exact: true }).waitFor({ timeout: 4000 });
+  assert.equal(await page.locator('#reply-form').getByText(message, { exact: true }).isVisible(), true);
+  assert.equal(await page.getByRole('complementary', { name: 'Details' }).getByText(message, { exact: true }).isVisible(), true);
+  await page.keyboard.press('e');
+  assert.equal(await page.evaluate(() => localStorage.getItem('safeharbor.timer.v2.1:1')), null);
+  assert.deepEqual(errors, []);
+});
+
+test('a terminal timer refusal from another tab withdraws retry on a stale ticket page', async (t) => {
+  const message = 'This ticket was closed without action and cannot receive time entries. Log the work on a new ticket.';
+  const html = PAGE.replace('</textarea>', '</textarea><label id="timer-log-chip">Log time</label>')
+    .replace('</main>', '<aside aria-label="Details"><button id="timer-btn" data-id="42">Start timer</button></aside></main>');
+  const { page, errors } = await fixture(t, { html });
+  await page.evaluate((refusal) => {
+    const key = 'safeharbor.timer.v2.1:1';
+    localStorage.setItem(key, JSON.stringify({ tenantId: 1, userId: 1, ticketId: 42, entryKey: 'timer:already-refused',
+      state: 'stopped', startedAt: 1000, endedAt: 601000, timeRefusal: refusal }));
+    window.dispatchEvent(new StorageEvent('storage', { key }));
+  }, message);
+  assert.equal(await page.locator('#timer-btn').isVisible(), false);
+  assert.equal(await page.locator('#reply-form').getByText(message, { exact: true }).isVisible(), true);
   assert.deepEqual(errors, []);
 });
 

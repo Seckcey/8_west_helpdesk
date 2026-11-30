@@ -38,6 +38,7 @@ function westy_billing_ai_time(mixed $stored): DateTimeImmutable
 /** Called only for an enabled, resolved workflow with no matching time. The caller holds the tenant lock. */
 function westy_billing_ai_service(PDO $pdo,array $run,array $outbox): ?array
 {
+    if (($run['state'] ?? null) !== 'resolved') return null;
     $scope=[$run['tenant_id'],$run['id']];
     $seal=westy_work_log_state($pdo,(int)$run['tenant_id'],(int)$run['id']);
     $verdict=$seal['qa_state']??null;
@@ -88,6 +89,7 @@ function westy_billing_payload(PDO $pdo, array $run, array $outbox, array $confi
 {
     if ($run['customer_id']===WESTY_BILLING_EXCLUDED_CUSTOMER || !in_array($run['tenant_slug'],$config['tenant_slugs'],true)
         || !in_array($run['customer_id'],$config['customer_ids'],true)) throw new RuntimeException('billing_scope_not_enabled');
+    if (($run['state'] ?? null) === 'closed_no_action') throw new RuntimeException('workflow_not_billable');
     $lock=westy_workflow_lock($pdo);
     $ticket=westy_workflow_row($pdo,'SELECT status,resolved_at,client_id,merged_into_id FROM tickets WHERE tenant_id=? AND id=?'.$lock,[$run['tenant_id'],$run['ticket_id']]);
     $binding=westy_workflow_row($pdo,'SELECT client_id FROM suite_customer_sync_bindings WHERE tenant_id=? AND customer_id=? AND status=?'.$lock,[$run['tenant_id'],$run['customer_id'],'active']);
@@ -226,7 +228,8 @@ function westy_billing_response(array $response,string $eventKey,?array $payload
 /** The cron visits due handoffs in ID order, up to ten per run. */
 function westy_billing_due_ids(PDO $pdo): array
 {
-    return $pdo->query("SELECT id FROM westy_billing_outbox WHERE state NOT IN ('accepted','blocked','qa_pending')
+    return $pdo->query("SELECT b.id FROM westy_billing_outbox b WHERE b.state NOT IN ('accepted','blocked','qa_pending')
+        AND NOT EXISTS (SELECT 1 FROM westy_workflows w WHERE w.tenant_id=b.tenant_id AND w.id=b.workflow_id AND w.state='closed_no_action')
         AND (next_attempt_at IS NULL OR next_attempt_at<=UTC_TIMESTAMP()) ORDER BY id LIMIT 10")->fetchAll(PDO::FETCH_COLUMN);
 }
 
@@ -244,7 +247,7 @@ function westy_billing_release_expired_qa(PDO $pdo, array $config): int
     $eligible = "state = 'qa_pending' AND created_at <= ? AND payload_json IS NULL AND payload_sha256 IS NULL
         AND EXISTS (SELECT 1 FROM westy_workflows w JOIN tenants t ON t.id = w.tenant_id
             WHERE w.tenant_id = westy_billing_outbox.tenant_id AND w.id = westy_billing_outbox.workflow_id
-              AND t.slug IN ($tenants) AND w.customer_id IN ($customers) AND w.customer_id <> ?)
+              AND w.state <> 'closed_no_action' AND t.slug IN ($tenants) AND w.customer_id IN ($customers) AND w.customer_id <> ?)
         AND NOT EXISTS (SELECT 1 FROM westy_workflow_log_state s WHERE s.tenant_id = westy_billing_outbox.tenant_id
             AND s.workflow_id = westy_billing_outbox.workflow_id AND s.qa_state IS NOT NULL)
         AND NOT EXISTS (SELECT 1 FROM westy_workflow_v4_receipts r WHERE r.tenant_id = westy_billing_outbox.tenant_id

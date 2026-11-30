@@ -12,6 +12,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/../lib/render.php';
 require_once __DIR__ . '/../lib/coastmark_time_billing.php';
 require_once __DIR__ . '/../lib/time_page.php';
+require_once __DIR__ . '/../lib/westy_workflow.php';
 enforce_https();
 $user = require_login();
 $tenantId = (int)$user['tenant_id'];
@@ -83,7 +84,7 @@ $approvedBillable = count(array_filter(
 
 // Suggestions: active tickets with recent tech activity but no entry today.
 $sq = db()->prepare(
-    "SELECT t.id, t.subject,
+    "SELECT t.id, t.tenant_id, t.client_id, t.subject, t.status, t.assignee_id,
             10 AS minutes,
             t.updated_at AS worked_at,
             'Recent activity today; conservative 10m suggestion' AS reason
@@ -97,7 +98,7 @@ $sq = db()->prepare(
       ORDER BY t.updated_at DESC LIMIT 3"
 );
 $sq->execute([$tenantId, (int)$user['id'], (int)$user['id']]);
-$suggestions = $sq->fetchAll();
+$suggestions = westy_workflow_ticket_owners(db(), $tenantId, $sq->fetchAll());
 
 $pendingReview = [];
 if ($canReview) {
@@ -263,13 +264,13 @@ page_top($user, 'Time', 'time');
           (string)$s['worked_at'],
       ])), 0, 50);
     ?>
-    <div class="sugg-row" data-ticket-id="<?= (int)$s['id'] ?>" data-minutes="<?= (int)$s['minutes'] ?>" data-entry-key="<?= h($suggestionKey) ?>" data-worked-at="<?= h($suggestionWorkedAt) ?>">
+    <div class="sugg-row" data-ticket-id="<?= (int)$s['id'] ?>" data-minutes="<?= (int)$s['minutes'] ?>" data-entry-key="<?= h($suggestionKey) ?>" data-worked-at="<?= h($suggestionWorkedAt) ?>"<?= $s['closed_no_action'] ? ' data-time-refusal="' . h(TimeEntryClosedNoActionException::MESSAGE) . '"' : '' ?>>
       <span class="sugg-dot"></span>
       <div class="sugg-main">
-        <div class="sugg-title"><?= h(ticket_minutes_label((int)$s['minutes'])) ?> on <a class="link" href="/ticket.php?id=<?= (int)$s['id'] ?>">#<?= (int)$s['id'] ?> <?= h($s['subject']) ?></a></div>
-        <div class="sugg-reason">You worked on this ticket today and logged no time on it. <?= h(ticket_minutes_label((int)$s['minutes'])) ?> is a starting guess.</div>
+        <div class="sugg-title"><?php if (!$s['closed_no_action']): ?><?= h(ticket_minutes_label((int)$s['minutes'])) ?> on <?php endif; ?><a class="link" href="/ticket.php?id=<?= (int)$s['id'] ?>">#<?= (int)$s['id'] ?> <?= h($s['subject']) ?></a></div>
+        <div class="sugg-reason"><?= $s['closed_no_action'] ? h(TimeEntryClosedNoActionException::MESSAGE) : 'You worked on this ticket today and logged no time on it. ' . h(ticket_minutes_label((int)$s['minutes'])) . ' is a starting guess.' ?></div>
       </div>
-      <button class="btn-chip sugg-accept">Log it</button>
+      <?php if (!$s['closed_no_action']): ?><button class="btn-chip sugg-accept">Log it</button><?php endif; ?>
       <button class="btn-link sugg-dismiss">Dismiss</button>
     </div>
     <?php endforeach; ?>

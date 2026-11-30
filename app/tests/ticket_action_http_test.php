@@ -14,6 +14,7 @@
  */
 declare(strict_types=1);
 require_once __DIR__ . '/sql_file.php';
+require_once __DIR__ . '/westy_time_race.php';
 
 if (PHP_SAPI !== 'cli' || getenv('SAFEHARBOR_TICKET_ACTION_TEST_DISPOSABLE_SERVER') !== '1') exit(2);
 $host = getenv('SAFEHARBOR_TICKET_ACTION_TEST_HOST') ?: '127.0.0.1';
@@ -92,10 +93,14 @@ try {
     $limitedPass = bin2hex(random_bytes(12));
     $pdo->exec("CREATE USER '$limitedUser'@'%' IDENTIFIED BY '$limitedPass'");
     $pdo->exec("GRANT SELECT, INSERT, UPDATE ON `$database`.* TO '$limitedUser'@'%'");
+    $pdo->exec("GRANT EXECUTE ON FUNCTION `$database`.westy_workflow_schema_health TO '$limitedUser'@'%'");
+    $timeLogin = ["mysql:host=$host;port=$port;dbname=$database;charset=utf8mb4", $limitedUser, $limitedPass];
+    westy_time_lock_checks($pdo, $timeLogin, $check);
+    $pdo->exec("GRANT EXECUTE ON FUNCTION `$database`.westy_close_no_action_schema_health TO '$limitedUser'@'%'");
 
     // Staff sessions are files: one per person, each with its own CSRF token.
     $sessions = [];
-    foreach ([101, 102, 104, 201] as $id) {
+    foreach ([101, 102, 104, 201, 301] as $id) {
         $sessions[$id] = ['id' => bin2hex(random_bytes(16)), 'csrf' => bin2hex(random_bytes(32))];
     }
     /** A runtime copy of the app on its own port, signed in to the database as $dbUser. */
@@ -105,6 +110,8 @@ try {
         $copyTree($app . '/lib', $root . '/lib');
         copy($app . '/public/ticket.php', $root . '/public/ticket.php');
         copy($app . '/public/api/ticket_action.php', $root . '/public/api/ticket_action.php');
+        copy($app . '/public/api/timer.php', $root . '/public/api/timer.php');
+        copy($app . '/public/time.php', $root . '/public/time.php');
         copy($app . '/public/ticket_new.php', $root . '/public/ticket_new.php');
         $config = require $app . '/config/config.sample.php';
         $config['app_env'] = 'dev';
@@ -655,6 +662,111 @@ try {
     $check($r['status'] === 419 && $unchanged(), 'a form without its token creates nothing');
     $r = $http('POST', '/ticket_new.php', null, http_build_query(['client_id' => 11, 'subject' => 'Signed out']), ['Content-Type: application/x-www-form-urlencoded']);
     $check($r['status'] === 302 && str_starts_with($r['location'], '/login.php') && $unchanged(), 'nor does somebody who is not signed in');
+
+    // A technician may still have the working card open when the read-only closure arrives.
+    $pdo->exec("INSERT INTO tickets(id,tenant_id,client_id,subject,channel,status,external_key,auto_close_eligible,resolved_at,sla_due_at)
+        VALUES(7012,1,11,'Expected device setting','alert','resolved','alert:7012',0,UTC_TIMESTAMP(),UTC_TIMESTAMP())");
+    $pdo->exec("INSERT INTO westy_workflows(tenant_id,client_id,customer_id,ticket_id,workflow_key,alert_key,state,version,summary,started_at,updated_at)
+        VALUES(1,11,'22222222-2222-4222-8222-222222222222',7012,'11111111-1111-4111-8111-111111111111','alert:7012','working',1,'Checking',UTC_TIMESTAMP(),UTC_TIMESTAMP())");
+    $pdo->exec("UPDATE westy_workflows SET state='closed_no_action',version=2,summary='Expected device setting.',job_id=42,
+        evidence_sha256=REPEAT('a',64),job_completed_at=UTC_TIMESTAMP(),closed_at=UTC_TIMESTAMP() WHERE tenant_id=1 AND ticket_id=7012");
+    $message = 'This ticket was closed without action and cannot receive time entries. Log the work on a new ticket.';
+    $edit = ['id'=>7012,'field'=>'priority','value'=>'high'];
+    [$status,$result] = $act(102,$edit);
+    $card = $result['closed_workflow_card'] ?? '';
+    $check($status===200 && ($result['time_entry_refusal'] ?? null) === $message
+        && str_contains($card,'data-workflow-state="closed_no_action"') && str_contains($card,'Expected device setting.')
+        && !str_contains($card,'/time.php'), 'the edit returns the recorded read-only closure to a stale ticket tab');
+    [$status,$result] = $act(201,$edit);
+    $check($status===404 && !isset($result['closed_workflow_card']) && !isset($result['time_entry_refusal']), 'a staff edit cannot read another tenant’s closure');
+
+    $pdo->exec("INSERT INTO tickets(id,tenant_id,client_id,subject,channel,status,external_key,auto_close_eligible,sla_due_at)
+        VALUES(7104,3,31,'Read-only check','alert','open','alert:7104',1,UTC_TIMESTAMP())");
+    $receiver = new PDO(...$timeLogin);
+    $claimed = westy_time_send($receiver, westy_time_event(7104, 'claim'));
+    $writer = new PDO(...$timeLogin);
+    $writer->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+    $writer->beginTransaction();
+    $state = "SELECT state FROM westy_workflows WHERE tenant_id=3 AND ticket_id=7104";
+    $check($claimed['state'] === 'working' && $writer->query($state)->fetchColumn() === 'working', 'time writer opens its snapshot before closure');
+    $close = westy_time_event(7104, 'close_no_action');
+    $close['verification_method'] = 'agent_read_only_check';
+    $close['evidence_sha256'] = str_repeat('a', 64);
+    $close['job_id'] = 42;
+    $close['job_completed_at'] = $close['occurred_at'];
+    $closed = westy_time_send($receiver, $close);
+    $check($closed['state'] === 'closed_no_action' && $closed['receipt_id'] === $close['event_key'] && $closed['version'] === 2,
+        'the runtime receiver commits an actual no-action closure and receipt against the full schema');
+    $check($writer->query($state)->fetchColumn() === 'working' && $pdo->query($state)->fetchColumn() === 'closed_no_action',
+        'the time writer still sees the old state in a consistent read after the real closure commits');
+    $eventsBefore = $pdo->query('SELECT COUNT(*) FROM time_entry_events')->fetchColumn();
+    $end = time();
+    $facts = ['ticket_id'=>7104, 'minutes'=>5, 'worked_at'=>gmdate('Y-m-d\TH:i:s\Z', $end),
+        'started_at'=>gmdate('Y-m-d\TH:i:s\Z', $end-300), 'ended_at'=>gmdate('Y-m-d\TH:i:s\Z', $end)];
+    foreach (['timer','reply','suggestion'] as $source) {
+        foreach ([false,true] as $billable) {
+            $input = ['entry_key'=>"closed-7104-$source-".(int)$billable, 'source'=>$source, 'billable'=>$billable] + $facts;
+            if ($source === 'suggestion') unset($input['started_at'], $input['ended_at']);
+            try {
+                time_entry_create($writer, 3, 301, $input);
+                throw new RuntimeException("Full-schema $source was accepted after closure");
+            } catch (TimeEntryClosedNoActionException $e) {
+                $check(time_entry_http_status($e) === 409 && $e->getMessage() === $message,
+                    "full-schema $source (billable=".(int)$billable.") refuses time from the stale snapshot with new-ticket guidance");
+            }
+        }
+    }
+    try {
+        // The deployed five-column writer lets the original validator derive tenant and client.
+        $writer->exec("INSERT INTO time_entries(ticket_id,user_id,minutes,note,billable) VALUES(7104,301,5,'Legacy writer',0)");
+        throw new RuntimeException('A legacy insert with no tenant landed on the closed ticket');
+    } catch (PDOException $e) {
+        $check($e->getCode() === '45000' && str_contains($e->getMessage(), 'No time for a no-action closure'),
+            'the stale legacy writer without a tenant also hits the real no-action guard');
+    }
+    $writer->commit();
+    $good = ['ticket_id'=>7102, 'entry_key'=>'ordinary-suggestion-7102', 'source'=>'suggestion',
+        'minutes'=>5, 'worked_at'=>$facts['worked_at'], 'billable'=>false];
+    $check((int)$pdo->query('SELECT COUNT(*) FROM time_entries WHERE tenant_id=3 AND ticket_id=7104')->fetchColumn() === 0
+        && $pdo->query('SELECT COUNT(*) FROM time_entry_events')->fetchColumn() === $eventsBefore
+        && (int)$pdo->query('SELECT COUNT(*) FROM westy_billing_outbox b JOIN westy_workflows w ON w.id=b.workflow_id AND w.tenant_id=b.tenant_id WHERE w.tenant_id=3 AND w.ticket_id=7104')->fetchColumn() === 0,
+        'the six refused creates commit no time, audit event or billing outbox row');
+    $check(time_entry_create($writer,3,301,$good)['approval_status'] === 'pending' && time_entry_create($writer,3,301,$good)['replayed'],
+        'the same runtime can log and replay ordinary pending time on another ticket');
+
+    $x = $page(301, 7104);
+    $check($x->query('//*[@id="timer-btn" or @id="timer-log-chip" or @name="timer_minutes"]')->length === 0
+        && str_contains($text($x, '//aside[@aria-label="Details"]'), $message)
+        && str_contains($text($x, '//*[@id="reply-form"]'), $message),
+        'both Details and the composer explain where to log time on the resolved ticket');
+    $act(301, ['id'=>7104,'field'=>'status','value'=>'in_progress','chosen'=>true]);
+    $act(301, ['id'=>7104,'field'=>'assignee','value'=>'301']);
+    $x = $view(301, '/time.php');
+    $suggestion = '//*[@data-ticket-id="7104"][contains(@class,"sugg-row")]';
+    $check($x->query($suggestion.'//button[contains(@class,"sugg-accept")]')->length === 0
+        && str_contains($text($x, $suggestion), $message), 'reopened assigned ticket explains the restriction on the Time page');
+    foreach (['reply'=>'Reply sent.', 'note'=>'Note saved.'] as $mode=>$saved) {
+        $body = 'First stale tracked '.$mode;
+        $lastSeen = (int)$pdo->query('SELECT MAX(id) FROM messages WHERE ticket_id=7104')->fetchColumn();
+        $sent = $send(301, 7104, ['reply'=>$body, 'mode'=>$mode, 'entry_key'=>'closed-stale-'.$mode.'-7104',
+            'last_message_id'=>$lastSeen, 'timer_minutes'=>5, 'billable'=>1] + $facts);
+        $x = $page(301, 7104);
+        $notice = $text($x, '//*[contains(@class,"ticket-callout")][contains(.,"Time not logged")]');
+        $count = $pdo->prepare('SELECT COUNT(*) FROM messages WHERE ticket_id=7104 AND body=? AND kind=?');
+        $count->execute([$body, $mode === 'note' ? 'note' : 'tech']);
+        $check($sent['status'] === 302 && (int)$count->fetchColumn() === 1 && str_contains($notice, $saved.' '.$message)
+            && stripos($notice, 'retry') === false && $x->query('//*[@id="timer-btn" or @id="timer-log-chip"]')->length === 0,
+            "first tracked $mode saves once, explains the permanent time refusal and offers no retry after reopening");
+    }
+    foreach (['timer','suggestion'] as $source) {
+        $in = ['source'=>$source,'entry_key'=>'closed-api-'.$source.'-7104'] + $facts;
+        if ($source === 'suggestion') unset($in['started_at'], $in['ended_at']);
+        $r = $http('POST', '/api/timer.php', 301, json_encode($in), ['Content-Type: application/json','X-CSRF: '.$sessions[301]['csrf']]);
+        $check($r['status'] === 409 && json_decode($r['body'],true) === ['ok'=>false,'error'=>$message,'code'=>'ticket_closed_no_action'],
+            "first $source submission returns the permanent 409 and new-ticket guidance");
+    }
+    $check((int)$pdo->query('SELECT COUNT(*) FROM time_entries WHERE tenant_id=3 AND ticket_id=7104')->fetchColumn() === 0
+        && $pdo->query($state)->fetchColumn() === 'closed_no_action', 'reopening, replying and first time attempts preserve the final workflow and zero time');
 
     echo "PASS: $checks ticket action checks\n";
 } catch (Throwable $error) {

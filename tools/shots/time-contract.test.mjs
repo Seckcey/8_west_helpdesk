@@ -35,6 +35,12 @@ const PAGE = `<!doctype html>
     <button id="timer-stop" type="button">Retry logging</button>
     <button id="timer-discard" type="button">Discard</button>
   </section>
+  <section id="legacy-timer-quarantine" hidden>
+    <p id="legacy-timer-message"></p><button id="legacy-timer-claim">Claim as my timer</button><button id="legacy-timer-discard">Discard</button>
+  </section>
+  <div class="sugg-row" data-ticket-id="43" data-minutes="10" data-entry-key="suggestion:stale-43" data-worked-at="2026-11-30T01:00:00Z">
+    <span class="sugg-reason">Recent activity</span><button class="sugg-accept">Log it</button>
+  </div>
   <section id="time-entry-history">${ROWS.earlier}</section>
   <section id="time-review-queue">${ROWS.review}</section>
   <section id="time-adjustment-ledger">${ROWS.ledger}</section>
@@ -241,6 +247,59 @@ test('stopped timer survives failure and mismatched acknowledgement, then clears
     assert.deepEqual(requests[1], requests[0]);
     assert.deepEqual(requests[2], requests[0]);
     assert.equal(requests[0].entry_key, frozenTimer.entryKey);
+    assert.deepEqual(errors, []);
+  } finally {
+    await session.browser.close();
+  }
+});
+
+test('a no-action refusal keeps measured time readable but offers no retry for the timer or stale suggestion', async () => {
+  const message = 'This ticket was closed without action and cannot receive time entries. Log the work on a new ticket.';
+  const sources = [];
+  const session = await openPage({ responder: async (route) => {
+    sources.push(route.request().postDataJSON().source);
+    return route.fulfill({ status: 409, json: { ok: false, error: message, code: 'ticket_closed_no_action' } });
+  } });
+  try {
+    const { page, errors } = session;
+    await page.evaluate((key) => localStorage.setItem(key, JSON.stringify({
+      ticketId: 42, tenantId: '7', userId: '11', entryKey: 'timer:closed-test-42', state: 'active',
+      startedAt: Date.now() - 600000, endedAt: null,
+    })), TIMER_KEY);
+    await page.reload();
+    await page.locator('#timer-stop').click();
+    await page.getByText(message, { exact: true }).first().waitFor({ timeout: 4000 });
+    assert.equal(await page.locator('#timer-stop').isVisible(), false);
+    assert.doesNotMatch(await page.locator('#timer-widget').getAttribute('aria-label'), /retry/i);
+    assert.match(await page.locator('#timer-clock').innerText(), /^10:/);
+    await page.reload();
+    assert.equal(await page.locator('#timer-sub').innerText(), message);
+    assert.equal(await page.locator('#timer-stop').isVisible(), false);
+    assert.equal(await page.locator('#timer-discard').isVisible(), true);
+    await page.getByRole('button', { name: 'Log it', exact: true }).click();
+    await page.locator('.sugg-reason').getByText(message, { exact: true }).waitFor({ timeout: 4000 });
+    assert.equal(await page.locator('.sugg-accept').isVisible(), false);
+    assert.deepEqual(sources, ['timer', 'suggestion']);
+    assert.deepEqual(errors, []);
+  } finally {
+    await session.browser.close();
+  }
+});
+
+test('a known no-action ticket explains the refusal before an older local timer can be claimed', async () => {
+  const message = 'This ticket was closed without action and cannot receive time entries. Log the work on a new ticket.';
+  const session = await openPage({ responder: () => assert.fail('no time submission is allowed') });
+  try {
+    const { page, errors } = session;
+    await page.evaluate((refusal) => {
+      document.querySelector('.sugg-row').dataset.timeRefusal = refusal;
+      localStorage.setItem('safeharbor.timer.v1', JSON.stringify({ ticketId: 43, startedAt: Date.now() - 600000 }));
+      window.dispatchEvent(new StorageEvent('storage', { key: 'safeharbor.timer.v1' }));
+    }, message);
+    assert.match(await page.locator('#legacy-timer-message').innerText(), /Log the work on a new ticket/);
+    assert.equal(await page.locator('#legacy-timer-claim').isVisible(), false);
+    assert.equal(await page.locator('#legacy-timer-discard').isVisible(), true);
+    assert.equal(await page.evaluate((key) => localStorage.getItem(key), TIMER_KEY), null);
     assert.deepEqual(errors, []);
   } finally {
     await session.browser.close();
