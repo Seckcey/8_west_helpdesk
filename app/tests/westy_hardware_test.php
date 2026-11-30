@@ -15,6 +15,8 @@ foreach ([['schema_version'=>4],['action'=>'resume'],['device_id'=>0],['decision
 hw_refuse(fn()=>westy_workflow_request(substr($raw,0,-1).',"device_id":999}'),'duplicate field rejected');
 hw_refuse(fn()=>westy_workflow_request(westy_hardware_json(array_replace(hw_status($p),['expected_version'=>0]))),'v3 status does not accept extra authority fields');
 $settings=hw_settings();
+hw_refuse(fn()=>westy_hardware_unresolved(['ticket'=>['status'=>'open','resolved_at'=>null,'merged_into_id'=>null],
+    'run'=>['state'=>'closed_no_action','closed_at'=>null]]),'read-only closure itself bars unresolved hardware work');
 foreach (['present','absent','stale','ambiguous'] as $state) {
     $contact=westy_hardware_contact($p,80,$settings,hw_resolver($state));
     hw_check($contact['contact_state']===$state,'signed resolver preserves '.$state.' distinction');

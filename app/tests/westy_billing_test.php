@@ -227,6 +227,33 @@ $noSend=static function(PDO $db,array $settings,string $state,string $reason) us
     wb_check($actual===$state && $row['detail_code']===$reason && (int)$row['attempts']===0 && $row['payload_json']===null && $sent===0,
         'expected unsent '.$state.'/'.$reason.', got '.$actual.'/'.$row['detail_code']);
 };
+// Even an inconsistent old handoff with otherwise chargeable recovery, a passed QA seal,
+// and a verified service code can never dispatch against a no-action workflow.
+$noActionDb=wb_ai_database();
+$noActionDb->exec("UPDATE westy_workflows SET state='closed_no_action'");
+$noActionRun=$noActionDb->query('SELECT w.*,t.slug AS tenant_slug FROM westy_workflows w JOIN tenants t ON t.id=w.tenant_id')->fetch();
+wb_check(westy_billing_ai_service($noActionDb,$noActionRun,$box($noActionDb))===null,
+    'direct AI candidate selection cannot price even complete repair evidence on a no-action workflow');
+wb_error(fn()=>$build($noActionDb,$aiCovered),'workflow_not_billable');
+$noSend($noActionDb,$aiCovered,'blocked','workflow_not_billable');
+$noActionDb->sqliteCreateFunction('westy_work_log_schema_health', static fn():int=>1, 0);
+$noActionDb->sqliteCreateFunction('UTC_TIMESTAMP', static fn():string=>'2026-12-01 00:00:00', 0);
+$noActionDb->exec("DELETE FROM westy_workflow_v4_receipts; DELETE FROM westy_workflow_log_state;
+    UPDATE westy_billing_outbox SET state='qa_pending',created_at='2026-11-01 00:00:00',next_attempt_at=NULL");
+wb_check(westy_billing_release_expired_qa($noActionDb,$aiCovered)===0 && $box($noActionDb)['state']==='qa_pending',
+    'even an expired stray QA hold cannot release a no-action workflow to billing');
+$noActionDb->exec("UPDATE westy_billing_outbox SET state='ready'");
+wb_check(westy_billing_due_ids($noActionDb)===[], 'the worker does not select a stray no-action handoff');
+$noActionDb->prepare("UPDATE westy_billing_outbox SET state='uncertain',payload_json=?,payload_sha256=?,attempts=1")
+    ->execute([$aiVector,hash('sha256',$aiVector)]);
+$retryBodies=[];
+$retryTransport=static function(array $config,string $body) use (&$retryBodies):array {
+    $retryBodies[]=$body;
+    return ['status'=>503,'body'=>''];
+};
+wb_check(westy_billing_dispatch($noActionDb,1,$aiCovered,$retryTransport)==='blocked' && $retryBodies===[]
+    && (int)$box($noActionDb)['attempts']===1 && $box($noActionDb)['payload_json']===$aiVector,
+    'direct retry of a frozen fee on a no-action closure preserves the old bytes without another send');
 wb_check(westy_billing_settings($aiConfig)['ai_service']===$aiConfig['ai_service'],'valid AI customer list');
 wb_check($config['ai_service']===['enabled'=>false,'customer_ids'=>[]],'missing AI settings default to off');
 foreach ([null,'not a list',['named'=>$aiCustomer],[1=>$aiCustomer],[42],[null],['bad-uuid'],['AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA']] as $ids) {
@@ -298,6 +325,8 @@ $humanSource=json_encode(array_replace($source,['tenant_key'=>'8west','client_ke
     'entry_id'=>20,'source_version'=>0,'event_key'=>$timeEvent]));
 $db->prepare('INSERT INTO coastmark_time_export_claims VALUES(1,1,20,0,?,?,?)')->execute([$timeEvent,$humanSource,hash('sha256',$humanSource)]);
 wb_check($build($db,$aiCovered)['time_event_keys']===[$timeEvent],'exported approved time takes v1 even when all AI evidence passes');
+// Prove the approved-time branch separately, with a real export claim and accepted draft receipt.
+wb_error(fn()=>westy_billing_payload($db,$noActionRun,$box($db),$aiCovered),'workflow_not_billable');
 wb_check(westy_billing_dispatch($db,1,$aiCovered,static fn()=>['status'=>404,'body'=>''])==='blocked','v1 HTTP 404 still blocks');
 
 foreach (['qa_not_received','qa_not_received:delivery_uncertain'] as $released) {

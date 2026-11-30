@@ -12,7 +12,10 @@ function westy_workflow_resume_schema_ready(PDO $pdo): void
         return;
     }
     $column = westy_workflow_row($pdo, "SELECT column_type AS column_type FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='westy_workflow_receipts' AND column_name='action'", []);
-    if (($column['column_type'] ?? '') !== "enum('claim','progress','escalate','resolve','resume')") throw new RuntimeException('workflow_v2_schema_unavailable');
+    if (!in_array($column['column_type'] ?? '', [
+        "enum('claim','progress','escalate','resolve','resume')",
+        "enum('claim','progress','escalate','resolve','resume','close_no_action')",
+    ], true)) throw new RuntimeException('workflow_v2_schema_unavailable');
     $columns = $pdo->query("SELECT column_name AS column_name,column_type AS column_type,is_nullable AS is_nullable,collation_name AS collation_name,extra AS extra,generation_expression AS generation_expression FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='westy_workflow_grants'")->fetchAll(PDO::FETCH_UNIQUE | PDO::FETCH_ASSOC);
     $types = [
         'id'=>'bigint unsigned','tenant_id'=>'int unsigned','workflow_id'=>'bigint unsigned',
@@ -109,7 +112,7 @@ function westy_workflow_grant_matches(array $grant, array $run, array $ticket): 
 
 function westy_workflow_has_closure(PDO $pdo, int $tenantId, int $workflowId): bool
 {
-    return westy_workflow_row($pdo,"SELECT id FROM westy_workflow_receipts WHERE tenant_id=? AND workflow_id=? AND action='resolve' LIMIT 1",[$tenantId,$workflowId]) !== null
+    return westy_workflow_row($pdo,"SELECT id FROM westy_workflow_receipts WHERE tenant_id=? AND workflow_id=? AND action IN ('resolve','close_no_action') LIMIT 1",[$tenantId,$workflowId]) !== null
         || westy_workflow_row($pdo,'SELECT id FROM westy_billing_outbox WHERE tenant_id=? AND workflow_id=? LIMIT 1',[$tenantId,$workflowId]) !== null;
 }
 

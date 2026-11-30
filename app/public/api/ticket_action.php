@@ -59,6 +59,15 @@ $aq = db()->prepare('SELECT full_name, initials, color FROM users WHERE id = ?')
 $aq->execute([(int)($t['assignee_id'] ?? 0)]);
 $assignee = $aq->fetch() ?: null;
 
+// This tab may still show a working card even after Milepost has closed the alert's ticket.
+$workflowView = [];
+if (str_starts_with((string)($t['external_key'] ?? ''), 'alert:')) {
+    require_once __DIR__ . '/../../lib/westy_workflow.php';
+    $run = westy_workflow_ticket(db(), tenant_id(), $id);
+    if (($run['state'] ?? null) === 'closed_no_action') {
+        $workflowView['closed_workflow_card'] = westy_workflow_card($run);
+    }
+}
 json_out([
     'ok'      => true,
     'toast'   => $toast,
@@ -70,4 +79,4 @@ json_out([
     'sla'     => sla_lamp($t),
     'assignee_html' => '<span class="assignee-cell">' . avatar($assignee, 22) . '<span class="assignee-name">' . h($assignee['full_name'] ?? 'Unassigned') . '</span></span>',
     'assignee_avatar' => avatar($assignee),
-]);
+] + $workflowView);

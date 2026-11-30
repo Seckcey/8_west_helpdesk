@@ -203,12 +203,16 @@
       }
       if (typeof r.status === "string" && $("#thread")) paintTicketStatus(r.status);
       const workflow = $(".westy-workflow-card");
-      if (workflow) {
-        workflow.dataset.workflowState = "human_owned";
-        $("#westy-workflow-title", workflow).textContent = "A technician owns this ticket";
-        $("p", workflow).textContent = "The ticket was changed by a technician. Westy cannot close it automatically.";
-        $(".westy-workflow-actions [data-action]", workflow)?.remove();
-        $("[data-workflow-grant='create']", workflow)?.remove();
+      if (workflow && workflow.dataset.workflowState !== "closed_no_action") {
+        if (typeof r.closed_workflow_card === "string") {
+          workflow.outerHTML = r.closed_workflow_card;
+        } else {
+          workflow.dataset.workflowState = "human_owned";
+          $("#westy-workflow-title", workflow).textContent = "A technician owns this ticket";
+          $("p", workflow).textContent = "The ticket was changed by a technician. Westy cannot close it automatically.";
+          $(".westy-workflow-actions [data-action]", workflow)?.remove();
+          $("[data-workflow-grant='create']", workflow)?.remove();
+        }
       }
       return true;
     } catch (e) {

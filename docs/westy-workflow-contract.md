@@ -27,10 +27,12 @@ and approved delivery. These services use their own databases.
 ## Existing v1 service contract
 
 `POST /api/svc/westy_workflow.php` uses a separate exact registered service
-`milepost-workflow`, active in the signed provider tenant. It requires all of
-`westy_workflow.enabled=true`, a dedicated secret of at least 32 bytes, an exact
-tenant-slug allowlist, and an exact permanent customer UUID allowlist. The
-customer must have an active `suite_customer_sync_bindings` row in that tenant.
+`milepost-workflow`, active in the signed provider tenant. It requires
+`westy_workflow.enabled=true` and a dedicated secret of at least 32 bytes.
+The receiver admits the exact house slugs `8west` and `internal`. Other slugs
+require enabled managed-provider admission and a current provider registration.
+The signed customer UUID must have an active `suite_customer_sync_bindings` row
+for an operational client in the same tenant.
 There is no tenant-1, email, domain, or customer-name fallback.
 
 Headers are `X-8W-Service`, `X-8W-Timestamp` (Unix seconds) and
@@ -41,7 +43,7 @@ safeharbor-westy-workflow-v1\n{timestamp}\n{exact raw JSON bytes}
 ```
 
 The signature is valid for 300 seconds. Bodies are at most 16,384 bytes. JSON
-is a flat object with exactly the fields in
+is a flat object with exactly the 16 fields (including `schema_version`) in
 [the fixture](contracts/westy-workflow-v1.json); duplicate members are rejected.
 UUIDs are lowercase UUIDv4, timestamps exact `YYYY-MM-DDTHH:MM:SSZ` UTC.
 `occurred_at` may be at most 24 hours old or 30 seconds ahead. Freeze the body
@@ -54,16 +56,40 @@ signature only. Never reuse an event key for changed facts.
 | `progress` | Current version | Append internal system evidence and advance one version. No command runs. |
 | `escalate` | Current version | Stop automation, reopen for triage and optionally assign an exact active Safeharbor technician in the same tenant. |
 | `resolve` | Current version | Close only a still-owned ticket after independent job and alert-recovery evidence passes. |
+| `close_no_action` | Current version | Close a still-owned ticket after a reviewed read-only job finds that the alert is normal for this computer. The Milepost alert can remain open. Requires migration 041. |
 | `status` | Ignored | Return the current state without changing versions or writing a receipt. |
 
 Every operation includes the stable workflow UUID, customer UUID, provider
 tenant slug, original alert key, and unique event UUID. All nullable fields
-remain present. `assignee_id` is allowed only on escalation. The six
-verification fields are null on non-resolution requests. A resolution requires
+remain present. `assignee_id` is allowed only on escalation. The five
+verification fields are null on `claim`, `progress`, `escalate` and `status`. A repair resolution requires
 `verification_method=agent_job_and_alert_recovery`, a positive job ID, a 64-hex
 evidence digest, job completion at or after this workflow began, and recovery
 of the original alert at or after that job completed. Recovery must be within
 15 minutes before `occurred_at`.
+
+For `close_no_action`, Milepost supplies its fixed nonempty summary and
+`verification_method=agent_read_only_check`. The `evidence_sha256` is 64
+lowercase hex characters covering the check's closed result line and job facts.
+`job_id` is an integer of at least one. In UTC, `job_completed_at` is at or
+after workflow start and between `occurred_at - 3600 seconds` and `occurred_at`,
+inclusive. Both `alert_resolved_at` and `assignee_id` are present and null.
+
+Both closure actions lock and check the same tenant, customer, original alert,
+workflow and version. The workflow must be `working` and its ticket must be
+unassigned, unmerged and `in_progress`. A successful read-only closure
+increments the version once, stores the job and digest, sets the workflow's
+`closed_at` and ticket's `resolved_at` to the same UTC second, sets ticket status
+to `resolved` and clears `auto_close_eligible`. The transaction appends one
+system message, `Westy close_no_action: <summary>`, and one `close_no_action`
+receipt. Exact event/body replay returns that receipt with `replayed=true`.
+Changed bytes for the event key conflict.
+
+The workflow's terminal state is `closed_no_action`. Later ticket edits and
+staff notes preserve it. This closure creates no QA requirement, time entry,
+billing outbox row or draft invoice line. The ticket cannot receive time entries.
+The billing worker excludes it from approved-time handoffs, included services,
+AI fees and QA timeout release. Reports count it as a ticket closed by Westy.
 
 **The signed controller is the evidence authority.** Milepost must construct
 these facts by checking its own persisted successful job, endpoint and alert
@@ -77,7 +103,7 @@ The response includes `ok`, `action`, `ticket_id`, `workflow_key`, `version`,
 `state`, `ticket_url`, `receipt_id`, `replayed`, plus echoed `event_key`,
 `tenant_slug`, `customer_id`, and `alert_key`. Write receipt IDs are their stable
 event UUID; status has a null receipt ID. States are `working`, `needs_human`,
-`resolved`, and `human_owned`. A replay returns the original immutable result,
+`resolved`, `closed_no_action`, and `human_owned`. A replay returns the original immutable result,
 which is historical evidence. **Read fresh status before the next command**;
 an old successful claim receipt does not mean the ticket is still owned.
 
@@ -86,6 +112,13 @@ an old successful claim receipt does not mean the ticket is still owned.
 server. Stop on ownership conflict. Resolve an ambiguous response through a
 fresh status request or exact frozen replay; never issue a second event key to
 conceal an uncertain first result.
+
+For this action an older receiver, or one missing the 041 capability, returns
+HTTP 422 with `error=invalid_action`. After a definite refusal Milepost drops
+that pending event and sends its normal `escalate` once with its fixed summary.
+It never retries `close_no_action` for that case. A lost response uses exact
+replay. Milepost accepts `closed_no_action` as a terminal write receipt only for
+`close_no_action` and attaches no repair QA, billable service or service reference.
 
 <a id="prepared-v2-assignee-handback"></a>
 
@@ -420,7 +453,7 @@ acceptance is established by this source change.
 ## Billing boundary
 
 Existing approved-time v3 claim/send/status remains the supported billing
-source. Verified closure atomically creates one `westy_billing_outbox` row in
+source. A verified repair (`resolve`) atomically creates one `westy_billing_outbox` row in
 `qa_pending`. It creates neither time nor money and sends no mail.
 The separate default-off `westy_billing_handoff` configuration controls the
 actual CLI worker `app/cron/westy_billing_dispatch.php`.
@@ -542,6 +575,7 @@ JOIN westy_workflows AS w ON w.tenant_id = b.tenant_id AND w.id = b.workflow_id
 LEFT JOIN westy_workflow_log_state AS s ON s.tenant_id = b.tenant_id AND s.workflow_id = b.workflow_id
 SET b.state = 'waiting_for_time', b.detail_code = 'qa_not_received', b.updated_at = UTC_TIMESTAMP()
 WHERE b.tenant_id = :tenant_id AND t.slug = :tenant_slug AND b.id = :outbox_id
+  AND w.state <> 'closed_no_action'
   AND w.customer_id = :customer_id AND w.customer_id <> '4ebaeefa-b101-47f8-ac76-e49ab309d272'
   AND b.state = 'qa_pending' AND b.payload_json IS NULL AND b.payload_sha256 IS NULL
   AND b.created_at <= TIMESTAMPADD(HOUR, -GREATEST(48, LEAST(336, COALESCE(:qa_release_hours, 72))), UTC_TIMESTAMP())
@@ -572,6 +606,17 @@ all receipts, and restores the prior application. Never re-enable legacy
 auto-close eligibility for any ticket consumed by this workflow. No shared
 Apache restart, source migration, mail send, invoice send, or production canary
 is part of this source change.
+
+**Migration 041 rollout.** The previous v2 handback reader compares the entire
+receipt action enum. Stage the reader in `lib/westy_workflow_grants.php` that
+accepts both exact enum definitions before extending the database. Keep that
+reader in a source rollback. Apply `041_westy_close_no_action.sql` after 036
+through the standard migration procedure during a Safeharbor write freeze.
+After each apply or replay, grant the runtime account `EXECUTE` on
+`westy_close_no_action_schema_health` and verify it returns 1 as that account.
+The routine checks the two enums, evidence constraint and no-action guards.
+Existing actions retain their original readiness checks. Preserve the schema
+and receipts on rollback. Reapplying 036 alone would shrink the receipt enum.
 
 Validation: `php app/tests/westy_workflow_test.php` and the disposable MySQL
 `westy_workflow_mysql_test.php` cover contextual auth, malformed/duplicate JSON,

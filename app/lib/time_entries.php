@@ -126,6 +126,9 @@ function time_entry_create(PDO $pdo, int $tenantId, int $actorUserId, array $inp
             'pending',
         ]);
     } catch (PDOException $error) {
+        if (time_entry_error_contains($error, 'No time for a no-action closure')) {
+            throw new TimeEntryConflictException('This ticket was closed without action and cannot receive time entries.');
+        }
         // A concurrent retry can win the unique (tenant_id, entry_key) race.
         // Re-read and compare every stored fact; unrelated constraint failures
         // remain real faults and are never disguised as successful replays.

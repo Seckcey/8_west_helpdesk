@@ -50,7 +50,7 @@ function westy_workflow_date(mixed $value): bool
     return $date !== false && $date->format('Y-m-d\TH:i:s\Z') === $value;
 }
 
-function westy_workflow_request(string $body, ?int $now = null): array
+function westy_workflow_request(string $body, ?int $now = null, ?callable $requireCloseNoAction = null): array
 {
     if ($body === '' || strlen($body) > 16384) throw new InvalidArgumentException('invalid_body');
     // Probe only v4 here; keep the legacy decoder's depth and refusal behavior intact.
@@ -81,7 +81,9 @@ function westy_workflow_request(string $body, ?int $now = null): array
     if (!is_string($p['tenant_slug']) || preg_match('/\A[a-z0-9][a-z0-9-]{0,63}\z/D', $p['tenant_slug']) !== 1) throw new InvalidArgumentException('invalid_tenant');
     if (!is_string($p['alert_key']) || preg_match('/\Aalert:([1-9][0-9]{0,19})\z/D', $p['alert_key'], $alert) !== 1
         || (strlen($alert[1]) === 20 && strcmp($alert[1], '18446744073709551615') > 0)) throw new InvalidArgumentException('invalid_alert');
-    if (!in_array($p['action'], $v2 ? ['status','resume'] : ['claim','progress','escalate','resolve','status'], true)) throw new InvalidArgumentException('invalid_action');
+    if (!in_array($p['action'], $v2 ? ['status','resume'] : ['claim','progress','escalate','resolve','close_no_action','status'], true)) throw new InvalidArgumentException('invalid_action');
+    // Preserve the old receiver's invalid_action precedence when this extension is absent.
+    if ($p['action'] === 'close_no_action' && $requireCloseNoAction !== null) $requireCloseNoAction();
     if (!is_string($p['summary']) || !mb_check_encoding($p['summary'], 'UTF-8') || mb_strlen($p['summary']) > 2000
         || preg_match('/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/', $p['summary']) === 1) throw new InvalidArgumentException('invalid_summary');
     if ($p['action'] !== 'status' && trim($p['summary']) === '') throw new InvalidArgumentException('summary_required');
@@ -109,6 +111,12 @@ function westy_workflow_request(string $body, ?int $now = null): array
             || !westy_workflow_date($p['job_completed_at']) || !westy_workflow_date($p['alert_resolved_at'])
             || $p['job_completed_at'] > $p['alert_resolved_at'] || $p['alert_resolved_at'] > $p['occurred_at']
             || strtotime($p['occurred_at']) - strtotime($p['alert_resolved_at']) > 900) throw new InvalidArgumentException('independent_recovery_required');
+    } elseif ($p['action'] === 'close_no_action') {
+        if ($p['verification_method'] !== 'agent_read_only_check' || $p['job_id'] === null
+            || !is_string($p['evidence_sha256']) || preg_match('/\A[0-9a-f]{64}\z/D', $p['evidence_sha256']) !== 1
+            || $p['alert_resolved_at'] !== null || !westy_workflow_date($p['job_completed_at'])
+            || $p['job_completed_at'] > $p['occurred_at']
+            || strtotime($p['occurred_at']) - strtotime($p['job_completed_at']) > 3600) throw new InvalidArgumentException('read_only_check_required');
     } else {
         foreach (['verification_method','evidence_sha256','job_id','job_completed_at','alert_resolved_at'] as $key) {
             if ($p[$key] !== null) throw new InvalidArgumentException('verification_only_on_resolution');
@@ -129,8 +137,20 @@ function westy_workflow_row(PDO $pdo, string $sql, array $args): ?array
 }
 
 /** A partly applied migration must never enable unattended ticket closure. */
-function westy_workflow_schema_ready(PDO $pdo): void
+function westy_workflow_schema_ready(PDO $pdo, ?string $action = null): void
 {
+    if ($action === 'close_no_action') {
+        try {
+            $ready = (int)$pdo->query('SELECT westy_close_no_action_schema_health()')->fetchColumn();
+        } catch (PDOException $error) {
+            // Missing routine / EXECUTE means this receiver has no such capability.
+            // A connection failure is still an unavailable receiver, not a definite refusal.
+            if (!in_array((int)($error->errorInfo[1] ?? 0), [1305,1370], true)
+                && !str_contains($error->getMessage(), 'no such function: westy_close_no_action_schema_health')) throw $error;
+            throw new InvalidArgumentException('invalid_action', 0, $error);
+        }
+        if ($ready !== 1) throw new InvalidArgumentException('invalid_action');
+    }
     if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'mysql') return;
     if ((int)$pdo->query('SELECT westy_workflow_schema_health()')->fetchColumn() !== 1) throw new RuntimeException('workflow_schema_unavailable');
 }
@@ -154,7 +174,7 @@ function westy_workflow_receive(PDO $pdo, array $settings, array $p, string $req
         return westy_hardware_receive($pdo,$settings,$p,$requestHash);
     }
     $settings = westy_workflow_settings($settings);
-    westy_workflow_schema_ready($pdo);
+    westy_workflow_schema_ready($pdo, $p['action']);
     if (($p['schema_version'] ?? null) === 2) {
         require_once __DIR__ . '/westy_workflow_grants.php';
         westy_workflow_resume_schema_ready($pdo);
@@ -226,19 +246,22 @@ function westy_workflow_receive(PDO $pdo, array $settings, array $p, string $req
             if (!$run) throw new WestyWorkflowConflict('workflow_not_found');
             if ((int)$run['version'] !== $p['expected_version']) throw new WestyWorkflowConflict('version_conflict');
             if ($run['state'] !== 'working' || $ticket['status'] !== 'in_progress' || $ticket['assignee_id'] !== null || $ticket['merged_into_id'] !== null) throw new WestyWorkflowConflict('human_owns_ticket');
-            if ($p['action'] === 'resolve' && str_replace(' ', 'T', $run['started_at']) . 'Z' > $p['job_completed_at']) throw new WestyWorkflowConflict('job_predates_workflow');
-            $state = match ($p['action']) { 'resolve'=>'resolved', 'escalate'=>'needs_human', default=>'working' };
+            $closing = in_array($p['action'], ['resolve','close_no_action'], true);
+            if ($closing && str_replace(' ', 'T', $run['started_at']) . 'Z' > $p['job_completed_at']) throw new WestyWorkflowConflict('job_predates_workflow');
+            $state = match ($p['action']) { 'resolve'=>'resolved', 'close_no_action'=>'closed_no_action', 'escalate'=>'needs_human', default=>'working' };
             if ($p['action'] === 'escalate') {
                 if ($p['assignee_id'] !== null && !westy_workflow_row($pdo, "SELECT id FROM users WHERE tenant_id = ? AND id = ? AND is_active = 1 AND role IN ('owner','admin','tech')" . $lock, [$tid,$p['assignee_id']])) throw new WestyWorkflowConflict('assignee_unavailable');
                 $pdo->prepare("UPDATE tickets SET status = 'open',assignee_id = ?,auto_close_eligible = 0 WHERE tenant_id = ? AND id = ?")->execute([$p['assignee_id'],$tid,$ticket['id']]);
-            } elseif ($p['action'] === 'resolve') {
-                require_once __DIR__ . '/westy_work_log.php';
-                westy_work_log_schema_ready($pdo);
+            } elseif ($closing) {
+                if ($p['action'] === 'resolve') {
+                    require_once __DIR__ . '/westy_work_log.php';
+                    westy_work_log_schema_ready($pdo);
+                }
                 $pdo->prepare("UPDATE tickets SET status = 'resolved',resolved_at = ?,auto_close_eligible = 0 WHERE tenant_id = ? AND id = ?")->execute([$now,$tid,$ticket['id']]);
             }
             $run['version'] = (int)$run['version'] + 1; $run['state'] = $state;
             $pdo->prepare('UPDATE westy_workflows SET state = ?,version = ?,summary = ?,evidence_sha256 = ?,job_id = ?,job_completed_at = ?,alert_resolved_at = ?,closed_at = ?,updated_at = ? WHERE tenant_id = ? AND id = ?')
-                ->execute([$state,$run['version'],$p['summary'],$p['evidence_sha256'],$p['job_id'],$p['job_completed_at'] === null ? null : gmdate('Y-m-d H:i:s',strtotime($p['job_completed_at'])),$p['alert_resolved_at'] === null ? null : gmdate('Y-m-d H:i:s',strtotime($p['alert_resolved_at'])),$state === 'resolved' ? $now : null,$now,$tid,$run['id']]);
+                ->execute([$state,$run['version'],$p['summary'],$p['evidence_sha256'],$p['job_id'],$p['job_completed_at'] === null ? null : gmdate('Y-m-d H:i:s',strtotime($p['job_completed_at'])),$p['alert_resolved_at'] === null ? null : gmdate('Y-m-d H:i:s',strtotime($p['alert_resolved_at'])),$closing ? $now : null,$now,$tid,$run['id']]);
         }
         // System evidence is never a customer reply or an approved time entry.
         $pdo->prepare('INSERT INTO messages (ticket_id,author_name,kind,body) VALUES (?,?,?,?)')->execute([$ticket['id'],'Westy workflow','system','Westy ' . $p['action'] . ': ' . $p['summary']]);
@@ -330,10 +353,12 @@ function westy_workflow_card(array $run): string
     $included=($run['state']??null)==='resolved' && ($run['billing_state']??null)==='accepted' && ($billingReceipt['completion']['state']??null)==='included'
         && ($billingReceipt['completion']['additional_amount_cents']??null)===0
         && ($billingReceipt['completion']['source']['run_key']??null)===($run['workflow_key']??null);
-    $labels = ['working'=>'Westy is troubleshooting','needs_human'=>'A technician is needed','human_owned'=>'A technician owns this ticket','resolved'=>'Recovery verified'];
+    $labels = ['working'=>'Westy is troubleshooting','needs_human'=>'A technician is needed','human_owned'=>'A technician owns this ticket',
+        'resolved'=>'Recovery verified','closed_no_action'=>'Closed without action'];
     $explanations = ['working'=>'Review progress and approve commands in Milepost. Taking over here pauses Westy before his next action.',
         'needs_human'=>'Westy stopped and left the findings below. Review the assigned technician or assign one to continue.',
         'human_owned'=>'Someone changed the ticket or added work. Westy cannot close it automatically.',
+        'closed_no_action'=>'No action was needed. A read-only check found this alert is normal for this computer.',
         'resolved'=>'Milepost recorded a completed agent job and fresh recovery of the original alert.'];
     $state = (string)$run['state'];
     $escape = static fn(mixed $value): string => htmlspecialchars((string)$value, ENT_QUOTES, 'UTF-8');
@@ -352,12 +377,12 @@ function westy_workflow_card(array $run): string
             . ' data-workflow-key="'.$escape($run['workflow_key']).'" data-version="'.(int)$run['grant_version'].'" data-grant-key="'.$escape($run['grant_key'] ?? '').'">'
             . ($grantControl === 'create' ? 'Return to Westy' : 'Cancel return request') . '</button>';
     }
-    if (!$included && ($state === 'resolved' || !empty($run['closed_at']))) $html .= '<a class="btn-ghost btn-sm" href="/time.php">Review time &amp; billing</a>';
+    if ($state !== 'closed_no_action' && !$included && ($state === 'resolved' || !empty($run['closed_at']))) $html .= '<a class="btn-ghost btn-sm" href="/time.php">Review time &amp; billing</a>';
     $html .= '</div>';
     if ($grantControl === 'create') $html .= '<p class="rail-note">You stay assigned until Milepost confirms the earlier commands were not sent and Westy accepts your return request.</p>';
     elseif (in_array($grantControl,['pending','cancel'],true)) $html .= '<p class="rail-note">A return request is recorded. It does not change the current owner. Its creator can cancel it until Westy accepts it.</p>';
     if ($grantControl !== '') $html .= '<p class="rail-note" data-workflow-grant-notice role="status" aria-live="polite"></p>';
-    if (isset($run['billing_state'])) {
+    if ($state !== 'closed_no_action' && isset($run['billing_state'])) {
         $billingLabels = ['qa_pending'=>'Waiting for the 24-hour review', 'waiting_for_time'=>'Billing is waiting for approved time and its Coastmark export.', 'ready'=>'Billing handoff is ready.',
             'sending'=>'Checking the billing handoff.', 'uncertain'=>'Billing receipt is being reconciled. No invoice email has been sent by Safeharbor.',
             'accepted'=>'Coastmark received the handoff. Review the invoice before sending.', 'blocked'=>'Billing needs a technician review before it can continue.'];
@@ -383,7 +408,8 @@ function westy_workflow_card(array $run): string
         }
     }
     if (!empty($run['evidence_sha256'])) {
-        $html .= '<details class="westy-workflow-evidence"><summary>Recovery evidence</summary><p>Agent job ' . (int)$run['job_id'] . '</p><code>' . $escape($run['evidence_sha256']) . '</code><p>Closed ' . $escape($run['closed_at']) . ' UTC</p></details>';
+        $evidenceLabel = $state === 'closed_no_action' ? 'Read-only check evidence' : 'Recovery evidence';
+        $html .= '<details class="westy-workflow-evidence"><summary>' . $evidenceLabel . '</summary><p>Agent job ' . (int)$run['job_id'] . '</p><code>' . $escape($run['evidence_sha256']) . '</code><p>Closed ' . $escape($run['closed_at']) . ' UTC</p></details>';
     }
     return $html . '</section>';
 }

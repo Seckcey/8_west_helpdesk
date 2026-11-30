@@ -317,14 +317,16 @@ function westy_work_log_rows(PDO $pdo, int $tenantId, int $ticketId, ?int $clien
     return $query->fetchAll(PDO::FETCH_ASSOC);
 }
 
-function westy_work_log_timeline(array $rows, bool $customer = false, ?array $state = null, bool $hasWorkflow = false): string
+function westy_work_log_timeline(array $rows, bool $customer = false, ?array $state = null, bool $hasWorkflow = false, bool $closedNoAction = false): string
 {
     if ($rows === [] && ($customer || $state === null)) return '';
     $html = '<section class="card reply" aria-label="Work log"><h2>Work log</h2>';
-    if (!$customer && ($state !== null || $hasWorkflow || in_array('milepost', array_column($rows, 'source'), true))) {
-        $html .= $state === null ? '<p>Not sealed yet. The log is sealed when the case ends.</p>'
-            : '<p>Sealed through step ' . h((string)$state['log_sealed_seq']) . '.</p>';
-        $verdict = match ($state['qa_state'] ?? null) {
+    if (!$customer && $state === null && !$closedNoAction && ($hasWorkflow || in_array('milepost', array_column($rows, 'source'), true))) {
+        $html .= '<p>Not sealed yet. The log is sealed when the case ends.</p>';
+    }
+    if (!$customer && $state !== null) {
+        $html .= '<p>Sealed through step ' . h((string)$state['log_sealed_seq']) . '.</p>';
+        $verdict = match ($closedNoAction ? null : ($state['qa_state'] ?? null)) {
             'passed' => 'passed',
             'fault_zero' => 'our fault, no charge',
             'void' => 'void',

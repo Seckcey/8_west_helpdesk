@@ -90,6 +90,7 @@ if ($ticket) {
     }
 }
 
+$closedNoAction = ($westyWorkflow['state'] ?? null) === 'closed_no_action';
 if (!$ticket) {
     page_top($user, 'Not found', 'queue');
     echo '<div class="page"><div class="card empty"><p>There is no ticket #' . $id . ' here. It may have been deleted, or the link may be wrong.</p><a class="link" href="/">Back to the queue</a></div></div>';
@@ -379,9 +380,9 @@ page_top($user, '#' . $id, 'queue');
       <?php if ($westyWorkflow): ?><?= westy_workflow_card($westyWorkflow) ?><?php endif; ?>
       <?php if ($customerSummaryError !== null): ?><p class="form-error" role="alert"><?= h($customerSummaryError) ?></p><?php endif; ?>
       <?php if ($customerSummaryView !== null): ?><?= customer_summary_card($customerSummaryView, $editedSummary) ?><?php endif; ?>
-      <?php if ($workLogAvailable): ?><?= westy_work_log_timeline($workLogRows, state: $workLogState, hasWorkflow: $westyWorkflow !== null) ?><?php endif; ?>
+      <?php if ($workLogAvailable): ?><?= westy_work_log_timeline($workLogRows, state: $workLogState, hasWorkflow: $westyWorkflow !== null, closedNoAction: $closedNoAction) ?><?php endif; ?>
       <?php if ($workLogAvailable && in_array($user['role'], ['owner','admin','tech'], true)): ?>
-        <?= westy_work_log_form($westyWorkflow !== null && $westyWorkflow['state'] !== 'human_owned', isset($_POST['work_log_step']) ? $_POST : [], $workLogError) ?>
+        <?= westy_work_log_form($westyWorkflow !== null && !$closedNoAction && $westyWorkflow['state'] !== 'human_owned', isset($_POST['work_log_step']) ? $_POST : [], $workLogError) ?>
       <?php elseif ($workLogError !== null): ?>
         <p class="form-error" role="alert"><?= h($workLogError) ?></p>
       <?php endif; ?>

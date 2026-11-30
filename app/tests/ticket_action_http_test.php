@@ -656,6 +656,21 @@ try {
     $r = $http('POST', '/ticket_new.php', null, http_build_query(['client_id' => 11, 'subject' => 'Signed out']), ['Content-Type: application/x-www-form-urlencoded']);
     $check($r['status'] === 302 && str_starts_with($r['location'], '/login.php') && $unchanged(), 'nor does somebody who is not signed in');
 
+    // A technician may still have the working card open when the read-only closure arrives.
+    $pdo->exec("INSERT INTO tickets(id,tenant_id,client_id,subject,channel,status,external_key,auto_close_eligible,resolved_at,sla_due_at)
+        VALUES(7012,1,11,'Expected device setting','alert','resolved','alert:7012',0,UTC_TIMESTAMP(),UTC_TIMESTAMP())");
+    $pdo->exec("INSERT INTO westy_workflows(tenant_id,client_id,customer_id,ticket_id,workflow_key,alert_key,state,version,summary,started_at,updated_at)
+        VALUES(1,11,'22222222-2222-4222-8222-222222222222',7012,'11111111-1111-4111-8111-111111111111','alert:7012','working',1,'Checking',UTC_TIMESTAMP(),UTC_TIMESTAMP())");
+    $pdo->exec("UPDATE westy_workflows SET state='closed_no_action',version=2,summary='Expected device setting.',job_id=42,
+        evidence_sha256=REPEAT('a',64),job_completed_at=UTC_TIMESTAMP(),closed_at=UTC_TIMESTAMP() WHERE tenant_id=1 AND ticket_id=7012");
+    $edit = ['id'=>7012,'field'=>'priority','value'=>'high'];
+    [$status,$result] = $act(102,$edit);
+    $card = $result['closed_workflow_card'] ?? '';
+    $check($status===200 && str_contains($card,'data-workflow-state="closed_no_action"') && str_contains($card,'Expected device setting.')
+        && !str_contains($card,'/time.php'), 'the edit returns the recorded read-only closure to a stale ticket tab');
+    [$status,$result] = $act(201,$edit);
+    $check($status===404 && !isset($result['closed_workflow_card']), 'a staff edit cannot read another tenant’s closure');
+
     echo "PASS: $checks ticket action checks\n";
 } catch (Throwable $error) {
     fwrite(STDERR, $error->getMessage() . "\n" . (is_file($runtime . '/http.log') ? substr((string)file_get_contents($runtime . '/http.log'), -6000) : ''));

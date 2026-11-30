@@ -74,7 +74,7 @@ PHP;
     }
 }
 /** Exact shipped endpoints, real auth/CSRF/HMAC and DML DB login; only synthetic session files. */
-function ww_http(PDO $pdo, array $config, array $base): void {
+function ww_http(PDO $pdo, array $config, array $base, callable $installCloseNoAction): void {
     $dir=sys_get_temp_dir().'/safeharbor-workflow-http-'.bin2hex(random_bytes(8)); $process=null;
     try {
         foreach (['lib','config','public/api/svc','sessions'] as $part) mkdir($dir.'/'.$part,0700,true);
@@ -122,6 +122,28 @@ function ww_http(PDO $pdo, array $config, array $base): void {
         [$code,$result]=$signed($resume);
         ww_check($code===200 && ww_same(json_decode($result,true),array_replace($accepted,['replayed'=>true])),'HTTP lost-response replay preserves original proof');
         ww_check($send('/api/westy_workflow_grant.php',json_encode(array_replace($grant,['action'=>'cancel'])),$headers)[0]===409,'HTTP cancellation cannot reverse consumption');
+        $claim = array_replace($base,['event_key'=>ww_key(8210),'workflow_key'=>ww_key(8211),'alert_key'=>'alert:8212']);
+        ww_send($pdo,$config['westy_workflow'],$claim);
+        $close = ww_close_request($claim,8213,time());
+        $before = ww_snapshot($pdo);
+        $bad = ['X-8W-Service: milepost-workflow','X-8W-Timestamp: '.time(),'X-8W-Signature: '.str_repeat('0',64)];
+        ww_check($send('/api/svc/westy_workflow.php',json_encode($close),$bad)[0]===401,'wrong close_no_action signature refused');
+        [$code,$result] = $signed($close);
+        ww_check($code===422 && json_decode($result,true)===['ok'=>false,'error'=>'invalid_action'],
+            'a signed close on pre-041 schema gets exactly the old unknown-action response');
+        [$code,$result] = $signed(array_replace($close,['summary'=>'']));
+        ww_check($code===422 && json_decode($result,true)===['ok'=>false,'error'=>'invalid_action'],
+            'pre-041 validation also matches unknown-action precedence on malformed close facts');
+        ww_check($signed(array_replace($claim,['action'=>'status']))[0]===200 && ww_snapshot($pdo)===$before,
+            'missing capability leaves status usable and closure writes nothing');
+        $installCloseNoAction();
+        ww_check($send('/api/svc/westy_workflow.php',json_encode($close),$bad)[0]===401 && ww_snapshot($pdo)===$before,
+            'enabling the action does not admit a bad signature');
+        [$code,$result] = $signed($close);
+        $closed = json_decode($result,true);
+        ww_check($code===200 && $closed['state']==='closed_no_action' && $closed['version']===2,'published endpoint closes using the signed v1 envelope');
+        [$code,$result] = $signed($close);
+        ww_check($code===200 && ww_same(json_decode($result,true),array_replace($closed,['replayed'=>true])),'HTTP retry returns the frozen closure');
     } finally {
         if (is_resource($process)) { proc_terminate($process); proc_close($process); }
         if (is_dir($dir)) {
@@ -239,7 +261,122 @@ try {
     $httpConfig['app_env']='dev'; $httpConfig['force_https']=false;
     $httpConfig['db']=['host'=>$host,'port'=>(int)$port,'name'=>$database,'charset'=>'utf8mb4','user'=>$runtimeName,'pass'=>$runtimePassword];
     $httpConfig['westy_workflow']=$settings;
-    ww_http($pdo,$httpConfig,$p);
+    $noActionMigration=__DIR__.'/../db/migrations/041_westy_close_no_action.sql';
+    // An unrelated approved-time claim and accepted draft receipt already exist in this fixture.
+    $exportHistory = static fn():array => [
+        $pdo->query('SELECT * FROM coastmark_time_export_claims ORDER BY id')->fetchAll(PDO::FETCH_ASSOC),
+        $pdo->query('SELECT * FROM coastmark_time_export_receipts ORDER BY id')->fetchAll(PDO::FETCH_ASSOC),
+    ];
+    $priorExports = $exportHistory();
+    ww_http($pdo,$httpConfig,$p,static function() use($pdo,$runtime,$database,$runtimeName,$noActionMigration):void {
+        ww_sql($pdo,$noActionMigration);
+        ww_error(fn()=>westy_workflow_schema_ready($runtime,'close_no_action'),'invalid_action','DML without the dedicated health grant refuses the new action');
+        $pdo->exec("GRANT EXECUTE ON FUNCTION `$database`.westy_close_no_action_schema_health TO '$runtimeName'@'%'");
+        westy_workflow_schema_ready($runtime,'close_no_action');
+        westy_workflow_resume_schema_ready($runtime);
+    });
+    $noAction = ww_no_action_cases($pdo,$settings,$p);
+    $closedTicket = (int)$noAction['ticket_id'];
+    $closedRun = (int)$noAction['id'];
+    $before041 = ww_snapshot($pdo);
+    ww_sql($pdo,$noActionMigration);
+    $pdo->exec("GRANT EXECUTE ON FUNCTION `$database`.westy_close_no_action_schema_health TO '$runtimeName'@'%'");
+    westy_workflow_schema_ready($runtime,'close_no_action');
+    westy_workflow_resume_schema_ready($runtime);
+    ww_check(ww_snapshot($pdo)===$before041,'041 replay preserves all rows including the new receipt and earlier handbacks');
+    [$newGrant,$newResume] = ww_human_case($pdo,$settings,$p,8220);
+    westy_workflow_grant_action($runtime,1,1,$newGrant);
+    ww_check(ww_send($runtime,$settings,$newResume)['state']==='working','existing v2 resume still writes with the extended receipt enum');
+
+    $pdo->exec("UPDATE tickets SET priority='urgent' WHERE tenant_id=1 AND id=$closedTicket");
+    $pdo->exec("INSERT INTO messages(ticket_id,author_name,kind,body) VALUES($closedTicket,'Technician','note','Checked history')");
+    $noteId = (int)$pdo->lastInsertId();
+    $pdo->exec("UPDATE messages SET body='Updated history note' WHERE id=$noteId");
+    $pdo->exec("DELETE FROM messages WHERE id=$noteId");
+    $pdo->prepare("INSERT INTO ticket_work_log(tenant_id,ticket_id,source,source_event_key,kind,actor_type,actor_key,summary,cause_code,customer_visible,occurred_at,created_at)
+        VALUES(1,?,'staff',?,'note','user','safeharbor-user:1','Read the original findings.','unknown',0,UTC_TIMESTAMP(),UTC_TIMESTAMP())")
+        ->execute([$closedTicket,ww_key(8230)]);
+    ww_check(westy_workflow_ticket($pdo,1,$closedTicket)===$noAction,'later ticket edits, message insert/update/delete and staff log preserve terminal proof and version');
+    foreach ([
+        ["INSERT INTO westy_billing_outbox(tenant_id,workflow_id,event_key) VALUES(1,$closedRun,'unexpected-close-fee')",'No billing for a no-action closure'],
+        ["INSERT INTO time_entries(tenant_id,ticket_id) VALUES(1,$closedTicket)",'No time for a no-action closure'],
+        ["UPDATE time_entries SET ticket_id=$closedTicket WHERE id=9900",'No time for a no-action closure'],
+        ["UPDATE westy_workflows SET state='working' WHERE tenant_id=1 AND id=$closedRun",'Westy no-action closure is final'],
+    ] as [$statement,$reason]) {
+        try { $runtime->exec($statement); throw new RuntimeException('unguarded write: '.$reason); }
+        catch (PDOException $error) { ww_check($error->getCode()==='45000' && str_contains($error->getMessage(),$reason),$reason); }
+    }
+    ww_check(westy_workflow_ticket($pdo,1,$closedTicket)===$noAction,'refused billing and time writes leave the terminal workflow intact');
+    // The regular 025 fixtures have actual time and approved billing on ticket 1.
+    // A stale sender cannot conceal those facts by relabelling the workflow.
+    try {
+        $pdo->exec("UPDATE westy_workflows SET state='closed_no_action',alert_resolved_at=NULL WHERE tenant_id=1 AND id=1");
+        throw new RuntimeException('existing charged work was relabelled');
+    } catch (PDOException $error) {
+        ww_check($error->getCode()==='45000' && str_contains($error->getMessage(),'without billing or time'),
+            'a run with a billing handoff cannot become closed_no_action');
+    }
+    $pdo->exec("INSERT INTO tickets(tenant_id,client_id,status,external_key) VALUES(1,1,'resolved','alert:8250')");
+    $priorTimeTicket=(int)$pdo->lastInsertId();
+    $pdo->prepare('INSERT INTO time_entries(tenant_id,ticket_id) VALUES(1,?)')->execute([$priorTimeTicket]);
+    try {
+        $pdo->prepare("INSERT INTO westy_workflows(tenant_id,client_id,customer_id,ticket_id,workflow_key,alert_key,state,version,summary,
+            evidence_sha256,job_id,job_completed_at,closed_at,started_at,updated_at)
+            VALUES(1,1,?,?,?,'alert:8250','closed_no_action',1,'Check',?,92,UTC_TIMESTAMP(),UTC_TIMESTAMP(),UTC_TIMESTAMP(),UTC_TIMESTAMP())")
+            ->execute([$customer,$priorTimeTicket,ww_key(8250),str_repeat('b',64)]);
+        throw new RuntimeException('a closed run was inserted over existing time');
+    } catch (PDOException $error) {
+        ww_check($error->getCode()==='45000' && str_contains($error->getMessage(),'requires an existing workflow'),
+            'a no-action closure can only be a transition of the claimed workflow');
+    }
+    $pdo->prepare("INSERT INTO westy_workflows(tenant_id,client_id,customer_id,ticket_id,workflow_key,alert_key,state,version,summary,started_at,updated_at)
+        VALUES(1,1,?,?,?,'alert:8250','working',1,'Check',UTC_TIMESTAMP(),UTC_TIMESTAMP())")->execute([$customer,$priorTimeTicket,ww_key(8250)]);
+    try {
+        $pdo->prepare("UPDATE westy_workflows SET state='closed_no_action',version=2,evidence_sha256=?,job_id=92,
+            job_completed_at=UTC_TIMESTAMP(),closed_at=UTC_TIMESTAMP() WHERE tenant_id=1 AND ticket_id=?")->execute([str_repeat('b',64),$priorTimeTicket]);
+        throw new RuntimeException('a run with time alone was relabelled');
+    } catch (PDOException $error) {
+        ww_check($error->getCode()==='45000' && str_contains($error->getMessage(),'without billing or time'),
+            'existing time alone prevents a no-action closure before any outbox or export exists');
+    }
+    ww_no_action_workers($pdo,$noAction);
+    ww_check($exportHistory()===$priorExports,'read-only closures, attempted time writes and later billing workers leave every export claim and draft receipt unchanged');
+    $raceClaim=array_replace($p,['event_key'=>ww_key(8240),'workflow_key'=>ww_key(8241),'alert_key'=>'alert:8242']);
+    $raceTicket=ww_send($pdo,$settings,$raceClaim)['ticket_id'];
+    $closeRaw=json_encode(ww_close_request($raceClaim,8243,time()),JSON_THROW_ON_ERROR);
+    $race=ww_race($pdo,$login,$settings,[['kind'=>'close','raw'=>$closeRaw]],$raceTicket);
+    ww_check($race===[['conflict'=>'version_conflict']] && westy_workflow_ticket($pdo,1,$raceTicket)['state']==='human_owned',
+        'a concurrent human edit wins before a waiting read-only close');
+    $raceClaim=array_replace($p,['event_key'=>ww_key(8260),'workflow_key'=>ww_key(8261),'alert_key'=>'alert:8262']);
+    $raceTicket=ww_send($pdo,$settings,$raceClaim)['ticket_id'];
+    $duplicate=['kind'=>'close','raw'=>json_encode(ww_close_request($raceClaim,8263,time()),JSON_THROW_ON_ERROR)];
+    $race=ww_race($pdo,$login,$settings,[$duplicate,$duplicate]);
+    $replays=array_column(array_column($race,'result'),'replayed');
+    sort($replays);
+    $raceRun=westy_workflow_ticket($pdo,1,$raceTicket);
+    ww_check($replays===[false,true] && $raceRun['state']==='closed_no_action' && (int)$raceRun['version']===2 && $raceRun['billing_state']===null
+        && (int)$pdo->query("SELECT COUNT(*) FROM messages WHERE ticket_id=$raceTicket")->fetchColumn()===2,
+        'two competing copies commit one close and one history line without billing');
+    $staleClaim = array_replace($p,['event_key'=>ww_key(8300),'workflow_key'=>ww_key(8301),'alert_key'=>'alert:8302']);
+    $staleTicket = (int)ww_send($pdo,$settings,$staleClaim)['ticket_id'];
+    $runtime->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+    $runtime->beginTransaction();
+    try {
+        $oldRun = westy_workflow_ticket($runtime,1,$staleTicket);
+        ww_check($oldRun['state']==='working','a delayed worker first sees an open workflow');
+        $closed = ww_send($pdo,$settings,ww_close_request($staleClaim,8303,time()));
+        ww_check($closed['state']==='closed_no_action' && westy_workflow_ticket($runtime,1,$staleTicket)['state']==='working',
+            'the receiver committed while the delayed worker still reads its old snapshot');
+        foreach ([
+            ['INSERT INTO westy_billing_outbox(tenant_id,workflow_id,event_key) VALUES(1,?,?)',[$oldRun['id'],'delayed-fee'],'No billing for a no-action closure'],
+            ['INSERT INTO time_entries(tenant_id,ticket_id) VALUES(1,?)',[$staleTicket],'No time for a no-action closure'],
+        ] as [$statement,$args,$reason]) {
+            try { $runtime->prepare($statement)->execute($args); throw new RuntimeException('stale worker write succeeded: '.$reason); }
+            catch (PDOException $error) { ww_check($error->getCode()==='45000' && str_contains($error->getMessage(),$reason),'stale worker refused: '.$reason); }
+        }
+    } finally {
+        $runtime->rollBack();
+    }
     ww_refuses(fn()=> $pdo->exec('UPDATE westy_workflows SET tenant_id=2 WHERE id=1'),'identity cannot be moved to another tenant');
     ww_refuses(fn()=> $pdo->exec('DELETE FROM westy_workflows WHERE id=1'),'workflow history cannot be deleted');
     // Restore a disposable work state directly to exercise each database guard.
@@ -259,6 +396,13 @@ try {
     ww_refuses(fn()=>westy_workflow_schema_ready($pdo),'partial migration fails closed');
     ww_refuses(fn()=>westy_workflow_schema_ready($runtime),'DML-only runtime sees missing guard through health function');
     ww_sql($pdo,$migration);
+    $pdo->exec('DROP TRIGGER trg_westy_work_log_insert_takeover');
+    ww_error(fn()=>westy_workflow_schema_ready($pdo,'close_no_action'),'invalid_action','installed staff work log must still transfer active ownership');
+    ww_sql($pdo,__DIR__.'/../db/migrations/039_westy_work_log.sql');
+    westy_workflow_schema_ready($pdo,'close_no_action');
+    $pdo->exec('DROP TRIGGER trg_westy_no_action_outbox_insert');
+    ww_error(fn()=>westy_workflow_schema_ready($runtime,'close_no_action'),'invalid_action','partial 041 with a missing billing guard refuses the new action');
+    westy_workflow_schema_ready($pdo);
     $pdo->exec('ALTER TABLE westy_workflows ALTER CHECK ck_westy_workflow_resolution NOT ENFORCED');
     ww_refuses(fn()=>westy_workflow_schema_ready($pdo),'unenforced resolution check fails closed');
     echo "PASS $checks total MySQL workflow and migration checks.\n";
