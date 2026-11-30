@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 require_once __DIR__ . '/../lib/westy_workflow.php';
+require_once __DIR__ . '/../lib/time_entries.php';
 $checks = 0;
 function owner_check(bool $ok, string $name): void { global $checks; if (!$ok) throw new RuntimeException($name); $checks++; }
 class OwnerTestPDO extends PDO {
@@ -20,6 +21,13 @@ $pdo->prepares = 0;
 $decorated = westy_workflow_ticket_owners($pdo,1,$rows);
 owner_check(array_column($decorated,'westy_owned')===[true,false,false,false,false,false,false],'only the current matching tenant/client, active unassigned ticket and working workflow show Westy');
 owner_check($pdo->prepares===1,'queue enriches all eligible rows with one bounded read');
+$pdo->exec("UPDATE westy_workflows SET state='closed_no_action' WHERE ticket_id IN (2,3,4)");
+$closedRows = westy_workflow_ticket_owners($pdo,1,$rows);
+owner_check(array_column($closedRows,'closed_no_action') === [false,true,true,false,false,false,false],
+    'time controls follow terminal workflows on waiting and assigned tickets in the exact tenant');
+owner_check(westy_workflow_ticket_owners($pdo,1,[array_replace($rows[1],['client_id'=>12])])[0]['closed_no_action'] === false,
+    'a mismatched client cannot see the no-action time restriction');
+$pdo->exec("UPDATE westy_workflows SET state='working' WHERE ticket_id IN (2,3,4)");
 owner_check(count($decorated)===count($rows),'all existing queue rows and order remain');
 owner_check(westy_workflow_ticket_owners($pdo,2,[$rows[3]])[0]['westy_owned']===true,'second tenant independently sees its own service owner');
 $changed = array_replace($base,['client_id'=>12]);
@@ -49,6 +57,8 @@ try {
     require $temp.'/render.php';
     $owned=$decorated[0];
     $html=ticket_row($owned);
+    owner_check(str_contains(ticket_row($closedRows[1]),'data-time-refusal="'.TimeEntryClosedNoActionException::MESSAGE.'"')
+        && !str_contains($html,'data-time-refusal'), 'the real queue row gives the keyboard the time refusal only for a no-action closure');
     owner_check(str_contains($html,'aria-label="Assigned to Westy"') && !str_contains($html,'title="Unassigned"'),'actual queue row names the service owner accessibly');
     owner_check(str_contains(ticket_owner_avatar($owned,22),'width:22px') && str_contains(ticket_owner_avatar($owned,22),'title="Westy"'),'ticket detail shares the same owner avatar');
     $human=array_replace($base,['id'=>3,'assignee_id'=>8,'assignee_name'=>'Fixture <technician>','assignee_initials'=>'FT','assignee_color'=>'var(--gold)']);

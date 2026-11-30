@@ -66,6 +66,7 @@ if (str_starts_with((string)($t['external_key'] ?? ''), 'alert:')) {
     $run = westy_workflow_ticket(db(), tenant_id(), $id);
     if (($run['state'] ?? null) === 'closed_no_action') {
         $workflowView['closed_workflow_card'] = westy_workflow_card($run);
+        $workflowView['time_entry_refusal'] = TimeEntryClosedNoActionException::MESSAGE;
     }
 }
 json_out([

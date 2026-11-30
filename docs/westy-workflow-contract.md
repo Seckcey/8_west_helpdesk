@@ -601,7 +601,7 @@ administrator while Safeharbor is stopped, never as the web runtime account. The
 EXECUTE grant above. Leave both producer and receiver disabled until the exact customer and
 device canary is approved.
 
-Rollback disables the producer and receiver first, preserves all three tables and
+Before migration 041, rollback disables the producer and receiver first, preserves all three tables and
 all receipts, and restores the prior application. Never re-enable legacy
 auto-close eligibility for any ticket consumed by this workflow. No shared
 Apache restart, source migration, mail send, invoice send, or production canary
@@ -613,11 +613,16 @@ is part of this source change.
 2. Apply `041_westy_close_no_action.sql` after migration 036 during a Safeharbor write freeze using the standard migration procedure.
 3. After each apply or replay of 041, grant the runtime account `EXECUTE` on `westy_close_no_action_schema_health` and verify that `SELECT westy_close_no_action_schema_health()` returns `1` as that account.
 
-The previous v2 handback reader compares the entire receipt action enum.
-Keep the compatible reader in `lib/westy_workflow_grants.php` in any source rollback.
-The routine checks the two enums, evidence constraint and no-action guards.
-Existing actions retain their original readiness checks. Preserve the schema
-and receipts on rollback. Reapplying 036 alone would shrink the receipt enum.
+The health routine checks both enums, the evidence constraint and the no-action guards. Existing actions keep their original readiness checks.
+
+Migration 041 is an exception to the usual rule that the previous release works with the new schema.
+After applying 041, roll forward and keep the schema and receipts.
+Do not use `deploy.sh --rollback` to restore the pre-PR release.
+That release expects the old receipt action enum, so v2 status, resume and the staff “Return to Westy” grant fail with `workflow_v2_unavailable`.
+It can show HTTP 500 when staff try to log time on a no-action ticket.
+The original v1 actions still work, and the old receiver answers `close_no_action` with HTTP 422 and `{"ok":false,"error":"invalid_action"}`.
+The database still blocks time entries and billing outbox rows for a no-action closure.
+Reapplying 036 alone would shrink the receipt action enum.
 
 Validation: `php app/tests/westy_workflow_test.php` and the disposable MySQL
 `westy_workflow_mysql_test.php` cover contextual auth, malformed/duplicate JSON,
@@ -625,6 +630,8 @@ tenant/customer isolation, exact retries, version races, recovery boundaries,
 human takeover including same-second revert, escalation, immutable history,
 migration replay and missing guards. Existing full PHP/MySQL and browser
 contracts remain required before release.
+
+The MySQL ticket action suite (`php app/tests/ticket_action_http_test.php`) races time entry creation against workflow progress and claim, then tests logging time on a ticket the receiver closed without action.
 
 `php app/tests/westy_billing_test.php` proves that pending/missing/ambiguous
 time never leaves Safeharbor, an uncertain handoff retries identical bytes,

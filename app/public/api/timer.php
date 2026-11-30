@@ -91,6 +91,9 @@ try {
         json_out(['ok' => false, 'error' => 'Time could not be submitted just now.'], 500);
     }
     $response = ['ok' => false, 'error' => $error->getMessage()];
+    if ($error instanceof TimeEntryClosedNoActionException) {
+        $response['code'] = 'ticket_closed_no_action';
+    }
     if ($error instanceof TimeEntryForbiddenException
         && $error->getMessage() === 'Reply-time retry is not authorized for these facts.') {
         $response['code'] = 'reply_retry_unconfirmed';

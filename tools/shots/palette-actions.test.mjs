@@ -163,6 +163,30 @@ test('on the queue a highlighted row gets its own group: open it, change it, tim
   assert.deepEqual(errors, []);
 });
 
+test('the highlighted no-action ticket omits palette time actions and E explains where to log the work', async (t) => {
+  const { page, errors } = await fixture(t);
+  const message = 'This ticket was closed without action and cannot receive time entries. Log the work on a new ticket.';
+  await page.locator('.trow[data-ticket-id="101"]').evaluate((row, text) => { row.dataset.timeRefusal = text; }, message);
+  await page.keyboard.press('j');
+  await open(page);
+  const actions = await under(page, 'Ticket #101, highlighted');
+  assert.ok(actions.includes('Open'));
+  assert.ok(!actions.some(action => /timer|logging time/i.test(action)));
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('e');
+  await page.getByText(message, { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => localStorage.getItem('safeharbor.timer.v2.1:7')), null);
+  await page.evaluate((refusal) => {
+    localStorage.setItem('safeharbor.timer.v2.1:7', JSON.stringify({ tenantId: 1, userId: 7, ticketId: 101,
+      entryKey: 'timer:refused-101', startedAt: 1000, endedAt: 301000, state: 'stopped', timeRefusal: refusal }));
+  }, message);
+  await page.keyboard.press('j');
+  await page.keyboard.press('e');
+  await page.getByText('Your stopped time for #101 is on the Time page. Note its duration and discard that timer before starting another.', { exact: true }).waitFor({ timeout: 4000 });
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('safeharbor.timer.v2.1:7')).entryKey), 'timer:refused-101');
+  assert.deepEqual(errors, []);
+});
+
 test('with no row highlighted, or on a phone where no highlight shows, the palette offers nothing for "a ticket"', async (t) => {
   let { page, errors } = await fixture(t);
   await open(page);

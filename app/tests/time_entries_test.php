@@ -224,6 +224,8 @@ foreach (TIME_ENTRY_APP_SOURCES as $source) {
     if ($source==='suggestion') { $input['started_at']=null; $input['ended_at']=null; }
     time_expect_exception($source.' cannot record time on a no-action closure', TimeEntryConflictException::class,
         fn()=>time_entry_create($pdo,1,1,$input), 'closed without action');
+    time_expect_exception($source.' gives permanent new-ticket guidance on the first attempt', TimeEntryClosedNoActionException::class,
+        fn()=>time_entry_create($pdo,1,1,$input), 'This ticket was closed without action and cannot receive time entries. Log the work on a new ticket.');
 }
 time_check('refused entries create no billable or nonbillable time',
     (int)$pdo->query('SELECT COUNT(*) FROM time_entries WHERE tenant_id=1 AND ticket_id=410')->fetchColumn()===0);

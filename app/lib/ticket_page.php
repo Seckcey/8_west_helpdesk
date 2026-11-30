@@ -253,7 +253,7 @@ function ticket_merge_choices(array $others, ?int $now = null, string $timeZone 
  * The Details column. $menus is the three ticket_menu_button()s; $tag is sla_lamp()'s HTML.
  *
  * @param array{menus:string,tag:string,plan:string,minutes:int,contact:?array{name:string,email:string,portal?:bool},
- *              note:string,others:?list<array<string,mixed>>,device_url:?string} $parts
+ *              note:string,others:?list<array<string,mixed>>,device_url:?string,closed_no_action?:bool} $parts
  *        contact: null when nobody is attached; portal says the request came from the portal, which
  *        keeps no contact row. others: null on a merged ticket, which lists none.
  */
@@ -270,7 +270,9 @@ function ticket_details(array $ticket, array $parts): string
         . ($parts['plan'] !== '' ? '<p class="rail-note">' . h($parts['plan']) . '</p>' : '')
         . '<div class="rail-prop rail-time"><span class="rail-k">Your time</span>'
         . '<span class="rail-v"><span class="rail-minutes">' . h(ticket_minutes_label((int)$parts['minutes'])) . '</span>'
-        . '<button type="button" class="btn-secondary timer-btn" id="timer-btn" data-id="' . $id . '">Start timer<kbd class="kbd" aria-hidden="true">E</kbd></button></span></div>'
+        . (!empty($parts['closed_no_action']) ? '<span class="rail-note">' . h(TimeEntryClosedNoActionException::MESSAGE) . '</span>'
+            : '<button type="button" class="btn-secondary timer-btn" id="timer-btn" data-id="' . $id . '">Start timer<kbd class="kbd" aria-hidden="true">E</kbd></button>')
+        . '</span></div>'
         . '</div>';
 
     // The customer: who asked, how to reach them, whose they are, and what the team wrote about that client.

@@ -229,16 +229,16 @@ if (!$summaryPost && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['repl
                 'ended_at' => (string)($_POST['ended_at'] ?? ''),
                 'worked_at' => (string)($_POST['worked_at'] ?? ''),
             ];
-            // The message can commit before timer validation. Store an exact,
-            // actor-bound request digest first so a transient clock-window
-            // refusal does not strand an otherwise recoverable local timer.
-            $_SESSION['time_entry_retry'] = [
-                'tenant_id' => (int)$user['tenant_id'],
-                'user_id' => (int)$user['id'],
-                'entry_key' => $entryKey,
-                'request_fingerprint' => time_entry_retry_request_fingerprint($timeInput),
-            ];
             try {
+                if ($closedNoAction) throw new TimeEntryClosedNoActionException(TimeEntryClosedNoActionException::MESSAGE);
+                // The message has committed. Bind a retry to its exact actor and
+                // time facts before validation so a clock-window refusal is recoverable.
+                $_SESSION['time_entry_retry'] = [
+                    'tenant_id' => (int)$user['tenant_id'],
+                    'user_id' => (int)$user['id'],
+                    'entry_key' => $entryKey,
+                    'request_fingerprint' => time_entry_retry_request_fingerprint($timeInput),
+                ];
                 $normalizedTime = time_entry_validate_create_input($timeInput);
                 // Retain the canonical digest too. The raw and normalized
                 // digests authorize only the same facts, never a replacement.
@@ -250,6 +250,9 @@ if (!$summaryPost && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['repl
                     $_SESSION['time_entry_ack'] = $ackKey;
                     unset($_SESSION['time_entry_retry']);
                 }
+            } catch (TimeEntryClosedNoActionException $error) {
+                if (($_SESSION['time_entry_retry']['entry_key'] ?? null) === $entryKey) unset($_SESSION['time_entry_retry']);
+                $_SESSION['time_entry_notice'] = ($isNote ? 'Note saved. ' : 'Reply sent. ') . $error->getMessage();
             } catch (Throwable $error) {
                 // The reply is already saved. Do not turn that success into a
                 // 500 or acknowledge the browser timer; it remains locally
@@ -376,7 +379,7 @@ page_top($user, '#' . $id, 'queue');
   <?php endif; ?>
 
   <div class="ticket-grid">
-    <div class="thread" id="thread" data-ticket-id="<?= (int)$ticket['id'] ?>" data-status="<?= h($ticket['status']) ?>" data-priority="<?= h($ticket['priority']) ?>" data-owner="<?= !empty($ticket['assignee_id']) ? (int)$ticket['assignee_id'] : '' ?>">
+    <div class="thread" id="thread" data-ticket-id="<?= (int)$ticket['id'] ?>" data-status="<?= h($ticket['status']) ?>" data-priority="<?= h($ticket['priority']) ?>" data-owner="<?= !empty($ticket['assignee_id']) ? (int)$ticket['assignee_id'] : '' ?>"<?= $closedNoAction ? ' data-time-refusal="' . h(TimeEntryClosedNoActionException::MESSAGE) . '"' : '' ?>>
       <?php if ($westyWorkflow): ?><?= westy_workflow_card($westyWorkflow) ?><?php endif; ?>
       <?php if ($customerSummaryError !== null): ?><p class="form-error" role="alert"><?= h($customerSummaryError) ?></p><?php endif; ?>
       <?php if ($customerSummaryView !== null): ?><?= customer_summary_card($customerSummaryView, $editedSummary) ?><?php endif; ?>
@@ -403,11 +406,13 @@ page_top($user, '#' . $id, 'queue');
         <form method="post" action="/ticket.php?id=<?= (int)$ticket['id'] ?><?= h($selfQuery) ?>" id="reply-form" enctype="multipart/form-data">
           <?= csrf_field() ?>
           <input type="hidden" name="mode" id="composer-mode" value="reply">
+          <?php if (!$closedNoAction): ?>
           <input type="hidden" name="timer_minutes" id="f-timer-minutes" value="0">
           <input type="hidden" name="entry_key" id="f-timer-entry-key" value="">
           <input type="hidden" name="started_at" id="f-timer-started-at" value="">
           <input type="hidden" name="ended_at" id="f-timer-ended-at" value="">
           <input type="hidden" name="worked_at" id="f-timer-worked-at" value="">
+          <?php endif; ?>
           <input type="hidden" name="last_message_id" value="<?= (int)($thread ? max(array_column($thread, 'id')) : 0) ?>">
           <div class="composer-top">
             <div class="composer-tabs" role="tablist">
@@ -429,10 +434,14 @@ page_top($user, '#' . $id, 'queue');
             </label>
             <span class="reply-hint" id="composer-hint" data-audience="<?= h($replyHint) ?>" data-open-move="<?= h($replyOpenMove) ?>"
                   data-note="Only your team sees an internal note."><?= h($replyHint . ($ticket['status'] === 'open' ? ' ' . $replyOpenMove : '')) ?></span>
+            <?php if ($closedNoAction): ?>
+            <p class="reply-hint"><?= h(TimeEntryClosedNoActionException::MESSAGE) ?></p>
+            <?php else: ?>
             <label class="timer-log-chip" id="timer-log-chip" hidden>
               <input type="checkbox" id="f-billable" name="billable" value="1" checked>
               <span id="timer-log-text">log time</span>
             </label>
+            <?php endif; ?>
             <?= ticket_send_control($surveyOnResolve, $replyAudience['first_name'], intdiv(TICKET_WAITING_HOURS, 24)) ?>
           </div>
         </form>
@@ -441,6 +450,7 @@ page_top($user, '#' . $id, 'queue');
     </div>
 
     <?= ticket_details($ticket, [
+        'closed_no_action' => $closedNoAction,
         'menus' => ticket_menu_button('status', (int)$ticket['id'], 'Status', 'S', 'data-chip', status_chip($ticket['status']))
             . ticket_menu_button('priority', (int)$ticket['id'], 'Priority', 'P', 'data-pri', priority_glyph($ticket['priority'], true))
             . ticket_menu_button('assignee', (int)$ticket['id'], 'Assigned to', 'T', 'data-assignee',

@@ -8761,7 +8761,7 @@ DELIMITER ;
 
 -- BEGIN WESTY NO-ACTION CLOSURE (041)
 -- 041: Terminal, non-billable read-only closure. Apply after 036.
--- Use the Safeharbor write freeze for apply/replay; keep all rows and both enums on rollback.
+-- Apply or replay under the Safeharbor write freeze. After 041, roll forward with the schema and rows intact.
 -- The runtime needs EXECUTE only on the new health routine in addition to its existing grants.
 SET NAMES utf8mb4;
 SET time_zone = '+00:00';
@@ -8824,8 +8824,22 @@ FOR EACH ROW BEGIN
 END$$
 DROP TRIGGER IF EXISTS trg_westy_no_action_time_insert$$
 CREATE TRIGGER trg_westy_no_action_time_insert BEFORE INSERT ON time_entries
-FOR EACH ROW BEGIN
-  IF (SELECT state FROM westy_workflows WHERE tenant_id=NEW.tenant_id AND ticket_id=NEW.ticket_id FOR UPDATE) = 'closed_no_action' THEN
+FOR EACH ROW PRECEDES trg_time_entries_before_insert
+BEGIN
+  DECLARE time_tenant_id INT UNSIGNED;
+  DECLARE time_ticket_id INT UNSIGNED;
+  -- Older inserts supply only the ticket. Read its scope, locking ONLY the tenant
+  -- in this first lookup. Then lock the ticket before the workflow (or its gap).
+  SET time_tenant_id = (SELECT tenant.id FROM tenants AS tenant JOIN tickets AS ticket ON ticket.tenant_id=tenant.id
+    WHERE ticket.id=NEW.ticket_id FOR SHARE OF tenant);
+  IF NEW.tenant_id IS NOT NULL AND NEW.tenant_id <> time_tenant_id THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Time entry tenant must match ticket';
+  END IF;
+  SET time_ticket_id = (SELECT id FROM tickets WHERE tenant_id=time_tenant_id AND id=NEW.ticket_id FOR UPDATE);
+  IF time_ticket_id IS NULL THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Time entry ticket does not exist';
+  END IF;
+  IF (SELECT state FROM westy_workflows WHERE tenant_id=time_tenant_id AND ticket_id=time_ticket_id FOR UPDATE) = 'closed_no_action' THEN
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'No time for a no-action closure';
   END IF;
 END$$
@@ -8860,7 +8874,11 @@ BEGIN
       OR (trigger_name='trg_westy_no_action_outbox_insert' AND event_object_table='westy_billing_outbox' AND event_manipulation='INSERT'
         AND action_statement LIKE '%No billing for a no-action closure%')
       OR (trigger_name='trg_westy_no_action_time_insert' AND event_object_table='time_entries' AND event_manipulation='INSERT'
-        AND action_statement LIKE '%No time for a no-action closure%')
+        AND action_order=1 AND action_statement LIKE CONCAT(
+          '%WHERE ticket.id=NEW.ticket_id FOR SHARE OF tenant%',
+          'FROM tickets WHERE tenant_id=time_tenant_id AND id=NEW.ticket_id FOR UPDATE%',
+          'FROM westy_workflows WHERE tenant_id=time_tenant_id AND ticket_id=time_ticket_id FOR UPDATE) = ''closed_no_action'' THEN%',
+          'SIGNAL SQLSTATE ''45000'' SET MESSAGE_TEXT = ''No time for a no-action closure''%'))
       OR (trigger_name='trg_westy_no_action_time_move' AND event_object_table='time_entries' AND event_manipulation='UPDATE'
         AND action_statement LIKE '%No time for a no-action closure%'))) = 5;
 END$$

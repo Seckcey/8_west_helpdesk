@@ -205,6 +205,10 @@ try {
         'CREATE TABLE messages(id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,ticket_id INT UNSIGNED,author_name VARCHAR(128),kind VARCHAR(16),body TEXT,created_at DATETIME)',
         'CREATE TABLE time_entries(id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,tenant_id INT UNSIGNED,ticket_id INT UNSIGNED)',
     ] as $sql) $pdo->exec($sql.' ENGINE=InnoDB');
+    // This reduced table models the tenant derivation of the full 011 validator.
+    // Migration 041 orders its guard before that validator on both schemas.
+    $pdo->exec('CREATE TRIGGER trg_time_entries_before_insert BEFORE INSERT ON time_entries FOR EACH ROW
+        SET NEW.tenant_id = COALESCE(NEW.tenant_id, (SELECT tenant_id FROM tickets WHERE id=NEW.ticket_id))');
     $migration=__DIR__.'/../db/migrations/025_westy_workflow.sql';
     ww_sql($pdo,$migration);
     ww_sql($pdo,__DIR__.'/../db/migrations/039_westy_work_log.sql');

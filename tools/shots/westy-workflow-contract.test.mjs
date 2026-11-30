@@ -142,7 +142,10 @@ test('a staff edit keeps the read-only closure visible on the ticket', async (t)
 });
 
 test('a staff edit on a stale working card shows the recorded no-action closure and keeps the draft', async (t) => {
-  const { page, errors } = await fixture(t, { actionResult: { status: 'resolved', closed_workflow_card: closed } });
+  const message = 'This ticket was closed without action and cannot receive time entries. Log the work on a new ticket.';
+  const html = PAGE.replace('</textarea>', '</textarea><label id="timer-log-chip">Log time</label>')
+    .replace('</main>', '<aside aria-label="Details"><button type="button" id="timer-btn" data-id="42">Start timer</button></aside></main>');
+  const { page, errors } = await fixture(t, { html, actionResult: { status: 'resolved', closed_workflow_card: closed, time_entry_refusal: message } });
   await page.getByPlaceholder('Write a reply').fill('Keep my unfinished note.');
   await page.getByRole('button', { name: 'Take over ticket', exact: true }).click();
   await page.getByText('Fixture technician', { exact: true }).waitFor();
@@ -151,6 +154,29 @@ test('a staff edit on a stale working card shows the recorded no-action closure 
   assert.equal(await workflow.getByText('The check found the expected setting.').count(), 1);
   assert.equal(await workflow.getByRole('link', { name: 'Review time & billing' }).count(), 0);
   assert.equal(await page.locator('#reply-box').inputValue(), 'Keep my unfinished note.');
+  assert.equal(await page.locator('#timer-btn').isVisible(), false);
+  assert.equal(await page.locator('#timer-log-chip').isVisible(), false);
+  await page.locator('#thread').getByText(message, { exact: true }).waitFor({ timeout: 4000 });
+  assert.equal(await page.locator('#reply-form').getByText(message, { exact: true }).isVisible(), true);
+  assert.equal(await page.getByRole('complementary', { name: 'Details' }).getByText(message, { exact: true }).isVisible(), true);
+  await page.keyboard.press('e');
+  assert.equal(await page.evaluate(() => localStorage.getItem('safeharbor.timer.v2.1:1')), null);
+  assert.deepEqual(errors, []);
+});
+
+test('a terminal timer refusal from another tab withdraws retry on a stale ticket page', async (t) => {
+  const message = 'This ticket was closed without action and cannot receive time entries. Log the work on a new ticket.';
+  const html = PAGE.replace('</textarea>', '</textarea><label id="timer-log-chip">Log time</label>')
+    .replace('</main>', '<aside aria-label="Details"><button id="timer-btn" data-id="42">Start timer</button></aside></main>');
+  const { page, errors } = await fixture(t, { html });
+  await page.evaluate((refusal) => {
+    const key = 'safeharbor.timer.v2.1:1';
+    localStorage.setItem(key, JSON.stringify({ tenantId: 1, userId: 1, ticketId: 42, entryKey: 'timer:already-refused',
+      state: 'stopped', startedAt: 1000, endedAt: 601000, timeRefusal: refusal }));
+    window.dispatchEvent(new StorageEvent('storage', { key }));
+  }, message);
+  assert.equal(await page.locator('#timer-btn').isVisible(), false);
+  assert.equal(await page.locator('#reply-form').getByText(message, { exact: true }).isVisible(), true);
   assert.deepEqual(errors, []);
 });
 

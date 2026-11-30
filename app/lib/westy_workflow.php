@@ -297,38 +297,39 @@ function westy_workflow_ticket(PDO $pdo, int $tenantId, int $ticketId): ?array
     }
 }
 
-/** One bounded read per batch, including when the integration is later disabled. */
+/** Current service ownership and final no-action closures, in one scoped read per batch even with automation disabled. */
 function westy_workflow_ticket_owners(PDO $pdo, int $tenantId, array $tickets): array
 {
     $ids = [];
     foreach ($tickets as &$ticket) {
         $ticket['westy_owned'] = false;
-        if ((int)($ticket['tenant_id'] ?? 0) === $tenantId && (int)($ticket['id'] ?? 0) > 0
-            && ($ticket['status'] ?? '') === 'in_progress' && empty($ticket['assignee_id'])) {
+        $ticket['closed_no_action'] = false;
+        if ((int)($ticket['tenant_id'] ?? 0) === $tenantId && (int)($ticket['id'] ?? 0) > 0) {
             $ids[(int)$ticket['id']] = (int)$ticket['id'];
         }
     }
     unset($ticket);
-    $owned = [];
+    $runs = [];
     try {
         foreach (array_chunk(array_values($ids), 500) as $batch) {
-            $s = $pdo->prepare("SELECT w.ticket_id,w.client_id FROM westy_workflows w
+            $s = $pdo->prepare("SELECT w.ticket_id,w.client_id,w.state FROM westy_workflows w
                 JOIN tickets t ON t.id=w.ticket_id AND t.tenant_id=w.tenant_id AND t.client_id=w.client_id
-                WHERE w.tenant_id=? AND t.tenant_id=? AND w.state='working'
-                AND t.status='in_progress' AND t.assignee_id IS NULL
+                WHERE w.tenant_id=? AND t.tenant_id=?
+                AND (w.state='closed_no_action' OR (w.state='working' AND t.status='in_progress' AND t.assignee_id IS NULL))
                 AND t.id IN (" . implode(',', array_fill(0, count($batch), '?')) . ")");
             $s->execute(array_merge([$tenantId,$tenantId], $batch));
-            foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $row) $owned[(int)$row['ticket_id']] = (int)$row['client_id'];
+            foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $row) $runs[(int)$row['ticket_id']] = $row;
         }
     } catch (PDOException $error) {
         if (!(($pdo->getAttribute(PDO::ATTR_DRIVER_NAME)==='mysql' && (int)($error->errorInfo[1]??0)===1146)
             || ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME)==='sqlite' && str_contains($error->getMessage(),'no such table:')))) throw $error;
     }
     foreach ($tickets as &$ticket) {
-        $ticket['westy_owned'] = (int)($ticket['tenant_id'] ?? 0) === $tenantId
-            && isset($owned[(int)($ticket['id'] ?? 0)])
-            && $owned[(int)$ticket['id']] === (int)$ticket['client_id']
-            && ($ticket['status'] ?? '') === 'in_progress' && empty($ticket['assignee_id']);
+        $run = $runs[(int)($ticket['id'] ?? 0)] ?? null;
+        if ($run && (int)($ticket['tenant_id'] ?? 0) === $tenantId && (int)$run['client_id'] === (int)($ticket['client_id'] ?? 0)) {
+            $ticket['closed_no_action'] = $run['state'] === 'closed_no_action';
+            $ticket['westy_owned'] = $run['state'] === 'working' && ($ticket['status'] ?? '') === 'in_progress' && empty($ticket['assignee_id']);
+        }
     }
     unset($ticket);
     return $tickets;
