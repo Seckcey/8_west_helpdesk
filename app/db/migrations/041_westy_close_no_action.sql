@@ -67,15 +67,20 @@ FOR EACH ROW PRECEDES trg_time_entries_before_insert
 BEGIN
   DECLARE time_tenant_id INT UNSIGNED;
   DECLARE time_ticket_id INT UNSIGNED;
-  -- Older inserts supply only the ticket. Read its scope, locking ONLY the tenant
-  -- in this first lookup. Then lock the ticket before the workflow (or its gap).
-  SET time_tenant_id = (SELECT tenant.id FROM tenants AS tenant JOIN tickets AS ticket ON ticket.tenant_id=tenant.id
-    WHERE ticket.id=NEW.ticket_id FOR SHARE OF tenant);
-  IF NEW.tenant_id IS NOT NULL AND NEW.tenant_id <> time_tenant_id THEN
-    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Time entry tenant must match ticket';
+  DECLARE ticket_scope INT UNSIGNED;
+  -- The five-column writer omits tenant_id. Discover its scope with an ordinary
+  -- SELECT. A ticket read inside a stored SET can take a record lock here.
+  IF NEW.tenant_id IS NULL THEN
+    SELECT tenant_id INTO ticket_scope FROM tickets WHERE id=NEW.ticket_id;
   END IF;
+  SET time_tenant_id = (SELECT id FROM tenants WHERE id=COALESCE(NEW.tenant_id,ticket_scope) FOR SHARE);
   SET time_ticket_id = (SELECT id FROM tickets WHERE tenant_id=time_tenant_id AND id=NEW.ticket_id FOR UPDATE);
   IF time_ticket_id IS NULL THEN
+    -- Preserve the scope error for a supplied tenant that does not own the ticket.
+    SELECT tenant_id INTO ticket_scope FROM tickets WHERE id=NEW.ticket_id;
+    IF NEW.tenant_id <> ticket_scope THEN
+      SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Time entry tenant must match ticket';
+    END IF;
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Time entry ticket does not exist';
   END IF;
   IF (SELECT state FROM westy_workflows WHERE tenant_id=time_tenant_id AND ticket_id=time_ticket_id FOR UPDATE) = 'closed_no_action' THEN
@@ -114,8 +119,9 @@ BEGIN
         AND action_statement LIKE '%No billing for a no-action closure%')
       OR (trigger_name='trg_westy_no_action_time_insert' AND event_object_table='time_entries' AND event_manipulation='INSERT'
         AND action_order=1 AND action_statement LIKE CONCAT(
-          '%WHERE ticket.id=NEW.ticket_id FOR SHARE OF tenant%',
-          'FROM tickets WHERE tenant_id=time_tenant_id AND id=NEW.ticket_id FOR UPDATE%',
+          '%IF NEW.tenant_id IS NULL THEN%SELECT tenant_id INTO ticket_scope FROM tickets WHERE id=NEW.ticket_id;%',
+          'SET time_tenant_id = (SELECT id FROM tenants WHERE id=COALESCE(NEW.tenant_id,ticket_scope) FOR SHARE);%',
+          'SET time_ticket_id = (SELECT id FROM tickets WHERE tenant_id=time_tenant_id AND id=NEW.ticket_id FOR UPDATE);%',
           'FROM westy_workflows WHERE tenant_id=time_tenant_id AND ticket_id=time_ticket_id FOR UPDATE) = ''closed_no_action'' THEN%',
           'SIGNAL SQLSTATE ''45000'' SET MESSAGE_TEXT = ''No time for a no-action closure''%'))
       OR (trigger_name='trg_westy_no_action_time_move' AND event_object_table='time_entries' AND event_manipulation='UPDATE'
