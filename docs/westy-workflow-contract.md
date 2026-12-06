@@ -1,8 +1,8 @@
 # Westy alert-to-ticket workflow
 
-This document defines the original v1 controller contract and the installed v2
-assignee handback extension. The established application and migration procedure
-is in [the deployment runbook](../deploy/README.md).
+This document defines the original v1 controller contract, the installed v2
+assignee handback extension and the v2 automatic takeback contract. The
+established application and migration procedure is in [the deployment runbook](../deploy/README.md).
 
 The additive [hardware outcome receiver](westy-hardware-outcomes.md) and migration
 037 are installed as `3f3b128a`. They record unresolved hardware advice and a durable
@@ -180,9 +180,9 @@ V2 uses the same signed service endpoint, exact `milepost-workflow` identity,
 HMAC context and raw-byte authentication described above. V1 requests and
 responses retain their existing exact shapes and behavior. A missing or partial
 v2 capability fails explicitly; a producer must not silently fall back to v1.
-See [the v2 machine fixture](contracts/westy-workflow-v2.json).
+The assignee flow is covered by [the v2 machine fixture](contracts/westy-workflow-v2.json).
 
-Both v2 actions have exactly these fields:
+The v2 `status` and `resume` requests each have exactly 12 fields.
 
 `schema_version`, `action`, `event_key`, `workflow_key`, `tenant_slug`,
 `customer_id`, `alert_key`, `expected_version`, `grant_key`, `continuation_key`,
@@ -195,7 +195,7 @@ assignee fields belong in this envelope.
 | Action | Fixed or version-bound values | Effect |
 |---|---|---|
 | `status` | `expected_version=0`, both grant/continuation keys `null`, summary empty | Read current binding, ticket, eligible pending grant and accepted continuation; no writes or consumption. |
-| `resume` | Current grant-bound version, exact grant UUID, fresh continuation UUID, nonempty summary | Consume the assignee's grant and atomically return the same case to Westy. |
+| `resume` | Current grant-bound version, exact grant UUID, fresh continuation UUID, nonempty summary | Consume the pending grant and atomically return the same case to Westy. |
 
 The exact v2 status response contains `schema_version`, `ok`, `action`,
 `event_key`, `workflow_key`, `tenant_slug`, `customer_id`, `alert_key`,
@@ -208,13 +208,88 @@ It has `schema_version=2`, `action=status`, `receipt_id=null` and
 |---|---|
 | `binding` | `client_id`, `status=active` |
 | `ticket` | `client_id`, `status`, nullable `assignee_id`, `merged_into_id`, `resolved_at` |
-| `pending_grant` | `null`, or `grant_key`, `assignee_id`, `expected_version`, `created_at` |
+| `pending_grant` | `null`, or `grant_key`, `assignee_id`, `expected_version`, `created_at`. A system grant appends `issuer="system"` as its fifth field. |
 | `accepted_continuation` | `null`, or `grant_key`, `continuation_key`, `event_key`, `version`, `accepted_at`, `request_sha256`, `original_receipt` |
 
 The pending grant is exposed only while unconsumed, uncancelled and still
 matching the current assignee, version, `needs_human` state, unresolved/unmerged
 ticket and active binding. Status does not modify stale grants. Binding or
 scope conflicts return an error rather than a partially populated success.
+
+### V2 automatic takeback
+
+Milepost sends an HMAC-signed `POST /api/svc/westy_workflow.php` to request a
+one-use system grant for an untouched handoff. The request has exactly 13 keys.
+
+| Key | Required value |
+|---|---|
+| `schema_version`, `action` | Integer `2` and string `"takeback"` |
+| `event_key`, `workflow_key` | Request UUID and original workflow UUID |
+| `tenant_slug`, `customer_id`, `alert_key` | Signed provider slug, bound customer UUID and original alert key |
+| `expected_version` | Positive integer equal to the current `needs_human` version |
+| `grant_key` | UUID minted by Milepost, distinct from `event_key` |
+| `continuation_key`, `summary` | JSON `null` and the empty string `""` |
+| `occurred_at` | UTC timestamp within the usual signed-request validity window |
+| `attempt` | Integer `1` or `2` |
+
+Safeharbor uses its own UTC clock. The first attempt becomes eligible six hours
+after Safeharbor received the `escalate` receipt for the current version. The
+second becomes eligible 24 hours after it created the first system grant, even
+if the next handoff is recent. Each workflow can receive two system grants over
+its lifetime. Pending, cancelled and consumed system grants all count.
+
+**HTTP 200.** The 18 keys in the reply are `schema_version`,
+`ok`, `action`, `event_key`, `workflow_key`, `tenant_slug`, `customer_id`,
+`alert_key`, `ticket_id`, `ticket_url`, `version`, `state`, `receipt_id`,
+`replayed`, `binding`, `ticket`, `pending_grant`, `accepted_continuation`.
+It returns `ok=true`, `action="takeback"`, `state="needs_human"` and
+`receipt_id=null`. The live `accepted_continuation` has the same value as in
+status. `pending_grant` contains exactly five keys in order.
+
+| Key | Value |
+|---|---|
+| `grant_key` | The request's grant UUID |
+| `assignee_id` | Current ticket assignee |
+| `expected_version` | The reply's `version` |
+| `created_at` | UTC instant when Safeharbor created the grant |
+| `issuer` | `"system"` |
+
+The first grant returns `replayed=false`. To retry, Milepost resends identical
+request bytes under a fresh transport signature. Safeharbor compares their
+SHA-256 hash to the stored grant hash and rechecks the handoff. An eligible
+pending grant returns the live reply with `replayed=true` and writes nothing.
+A later `status` exposes the same five pending-grant keys. For assignee grants,
+`pending_grant` has four keys, and both `status` and `resume` are byte-identical
+to the original assignee flow.
+
+**HTTP 409.** The entire refusal body is `{"ok":false,"error":"<code>"}`.
+
+| Code | When Safeharbor returns it |
+|---|---|
+| `ticket_touched` | Human ownership, a changed ticket, non-system work since handoff, a ticket merged into this one since handoff, a cancellation at this version, or a pending assignee grant. A human touch takes precedence over a stale expected version. |
+| `too_soon` | The applicable six-hour or 24-hour window is still open. |
+| `limit_reached` | The workflow already has two system grants. |
+| `not_needs_human` | The run lacks a qualifying handoff or active staff assignee, or carries closure evidence. A hardware outcome alone supplies no escalation receipt. |
+| `version_conflict` | The same grant key has different request bytes, another workflow or an assignee issuer. A receipted event key, stale version, mismatched attempt, or competing pending system grant also conflicts. |
+| `binding_changed` | The tenant, customer, client, ticket and alert no longer identify the same operational binding and workflow. |
+
+Malformed envelopes return HTTP 422. The existing service authentication and
+provider admission checks return HTTP 401 on failure.
+
+Granting writes one row in `westy_workflow_grants`. Its `create_response`
+records the system issuer, attempt and UTC handoff and creation times. The
+current assignee can cancel through the existing grant endpoint. Cancellation
+blocks another automatic grant for that handoff. Grant creation preserves the
+ticket, workflow version and history. An accepted `resume` returns the ticket
+to Westy, records the usual resume receipt and adds this system message from
+`Westy workflow`.
+
+```text
+Westy took this ticket back automatically (try N of 2, grant <grant_key>). Nobody had worked on it since the handoff. Milepost confirmed the prior commands were not dispatched. Westy resume: <summary>
+```
+
+Takeback uses the existing v2 schema and requires no migration. A v2 receiver
+that predates takeback returns HTTP 422 `invalid_fields` for its 13-key request.
 
 ### Atomic resume and immutable acceptance
 

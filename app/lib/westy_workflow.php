@@ -68,7 +68,9 @@ function westy_workflow_request(string $body, ?int $now = null, ?callable $requi
         return westy_hardware_request($body,$now);
     }
     $v2 = ($p['schema_version'] ?? null) === 2;
+    $takeback = $v2 && ($p['action'] ?? null) === 'takeback';
     $keys = array_keys($p); $expected = $v2 ? WESTY_WORKFLOW_V2_FIELDS : WESTY_WORKFLOW_FIELDS;
+    if ($takeback) $expected[] = 'attempt';
     sort($keys); sort($expected);
     // Flat scalars only: counting key separators outside quoted values detects
     // duplicate members that json_decode would otherwise silently replace.
@@ -81,17 +83,25 @@ function westy_workflow_request(string $body, ?int $now = null, ?callable $requi
     if (!is_string($p['tenant_slug']) || preg_match('/\A[a-z0-9][a-z0-9-]{0,63}\z/D', $p['tenant_slug']) !== 1) throw new InvalidArgumentException('invalid_tenant');
     if (!is_string($p['alert_key']) || preg_match('/\Aalert:([1-9][0-9]{0,19})\z/D', $p['alert_key'], $alert) !== 1
         || (strlen($alert[1]) === 20 && strcmp($alert[1], '18446744073709551615') > 0)) throw new InvalidArgumentException('invalid_alert');
-    if (!in_array($p['action'], $v2 ? ['status','resume'] : ['claim','progress','escalate','resolve','close_no_action','status'], true)) throw new InvalidArgumentException('invalid_action');
+    if (!in_array($p['action'], $v2 ? ['status','resume','takeback'] : ['claim','progress','escalate','resolve','close_no_action','status'], true)) throw new InvalidArgumentException('invalid_action');
     // Preserve the old receiver's invalid_action precedence when this extension is absent.
     if ($p['action'] === 'close_no_action' && $requireCloseNoAction !== null) $requireCloseNoAction();
-    if (!is_string($p['summary']) || !mb_check_encoding($p['summary'], 'UTF-8') || mb_strlen($p['summary']) > 2000
-        || preg_match('/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/', $p['summary']) === 1) throw new InvalidArgumentException('invalid_summary');
-    if ($p['action'] !== 'status' && trim($p['summary']) === '') throw new InvalidArgumentException('summary_required');
+    if (!$takeback) {
+        if (!is_string($p['summary']) || !mb_check_encoding($p['summary'], 'UTF-8') || mb_strlen($p['summary']) > 2000
+            || preg_match('/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/', $p['summary']) === 1) throw new InvalidArgumentException('invalid_summary');
+        if ($p['action'] !== 'status' && trim($p['summary']) === '') throw new InvalidArgumentException('summary_required');
+    }
     if (!westy_workflow_date($p['occurred_at']) || abs(($now ?? time()) - strtotime($p['occurred_at'])) > 86400
         || strtotime($p['occurred_at']) > ($now ?? time()) + 30) throw new InvalidArgumentException('invalid_occurred_at');
     if ($v2) {
         if ($p['action'] === 'status') {
             if ($p['expected_version'] !== 0 || $p['grant_key'] !== null || $p['continuation_key'] !== null || $p['summary'] !== '') throw new InvalidArgumentException('invalid_status');
+        } elseif ($takeback) {
+            if ($p['expected_version'] < 1) throw new InvalidArgumentException('invalid_version');
+            if (!is_string($p['grant_key']) || preg_match(WESTY_WORKFLOW_UUID,$p['grant_key']) !== 1) throw new InvalidArgumentException('invalid_grant_key');
+            if ($p['continuation_key'] !== null || $p['summary'] !== '') throw new InvalidArgumentException('invalid_takeback');
+            if (!in_array($p['attempt'],[1,2],true)) throw new InvalidArgumentException('invalid_attempt');
+            if ($p['event_key'] === $p['grant_key']) throw new InvalidArgumentException('distinct_keys_required');
         } else {
             if ($p['expected_version'] < 1) throw new InvalidArgumentException('invalid_version');
             foreach (['grant_key','continuation_key'] as $key) {
@@ -163,7 +173,7 @@ function westy_workflow_result(array $run, string $action, ?string $receiptId, b
 }
 
 /** One local transaction; zero network, mail, AI, financial, or endpoint calls. */
-function westy_workflow_receive(PDO $pdo, array $settings, array $p, string $requestHash): array
+function westy_workflow_receive(PDO $pdo, array $settings, array $p, string $requestHash, ?int $clock = null): array
 {
     if (($p['schema_version'] ?? null) === 4) {
         require_once __DIR__ . '/westy_work_log.php';
@@ -179,6 +189,7 @@ function westy_workflow_receive(PDO $pdo, array $settings, array $p, string $req
         require_once __DIR__ . '/westy_workflow_grants.php';
         westy_workflow_resume_schema_ready($pdo);
     }
+    $takeback = ($p['schema_version'] ?? null) === 2 && $p['action'] === 'takeback';
     $managed = !in_array($p['tenant_slug'], ['8west', 'internal'], true);
     if ($managed && ($settings['managed_providers_enabled'] ?? false) !== true) throw new RuntimeException('unauthorized');
     if ($pdo->inTransaction()) throw new RuntimeException('transaction_ownership_required');
@@ -196,12 +207,12 @@ function westy_workflow_receive(PDO $pdo, array $settings, array $p, string $req
         $identity = westy_workflow_row($pdo, 'SELECT id FROM svc_identities WHERE tenant_id = ? AND service = ? AND is_active = 1' . $lock, [$tid, WESTY_WORKFLOW_SERVICE]);
         if (!$identity) throw new RuntimeException('unauthorized');
         $binding = westy_workflow_row($pdo, 'SELECT client_id FROM suite_customer_sync_bindings WHERE tenant_id = ? AND customer_id = ? AND status = ?' . $lock, [$tid,$p['customer_id'],'active']);
-        if (!$binding) throw new WestyWorkflowConflict('active_customer_binding_required');
-        if (!managed_customer_operational($pdo, $tid, (int)$binding['client_id'], true)) {
-            throw new WestyWorkflowConflict('active_customer_binding_required');
+        if (!$binding || !managed_customer_operational($pdo, $tid, (int)$binding['client_id'], true)) {
+            throw new WestyWorkflowConflict($takeback ? 'binding_changed' : 'active_customer_binding_required');
         }
         $prior = westy_workflow_row($pdo, 'SELECT request_sha256,response_json FROM westy_workflow_receipts WHERE tenant_id = ? AND event_key = ?', [$tid,$p['event_key']]);
         if ($prior) {
+            if ($takeback) throw new WestyWorkflowConflict('version_conflict');
             if (!hash_equals($prior['request_sha256'], $requestHash)) throw new WestyWorkflowConflict('event_key_conflict');
             $result = ($p['schema_version'] ?? null) === 2
                 ? westy_workflow_v2_replay($pdo,$tid,$p,$requestHash)
@@ -210,8 +221,8 @@ function westy_workflow_receive(PDO $pdo, array $settings, array $p, string $req
         }
         $ticket = westy_workflow_row($pdo, 'SELECT * FROM tickets WHERE tenant_id = ? AND external_key = ?' . $lock, [$tid,$p['alert_key']]);
         $run = westy_workflow_row($pdo, 'SELECT * FROM westy_workflows WHERE tenant_id = ? AND workflow_key = ?' . $lock, [$tid,$p['workflow_key']]);
-        if ($run && ($run['customer_id'] !== $p['customer_id'] || $run['alert_key'] !== $p['alert_key'] || !$ticket || (int)$run['ticket_id'] !== (int)$ticket['id'])) throw new WestyWorkflowConflict('workflow_scope_conflict');
-        if ($ticket && (int)$ticket['client_id'] !== (int)$binding['client_id']) throw new WestyWorkflowConflict('ticket_customer_conflict');
+        if ($run && ($run['customer_id'] !== $p['customer_id'] || $run['alert_key'] !== $p['alert_key'] || !$ticket || (int)$run['ticket_id'] !== (int)$ticket['id'])) throw new WestyWorkflowConflict($takeback ? 'binding_changed' : 'workflow_scope_conflict');
+        if ($ticket && (int)$ticket['client_id'] !== (int)$binding['client_id']) throw new WestyWorkflowConflict($takeback ? 'binding_changed' : 'ticket_customer_conflict');
         if ($p['action'] === 'status') {
             if (!$run) throw new WestyWorkflowConflict('workflow_not_found');
             if (($p['schema_version'] ?? null) === 2) {
@@ -219,6 +230,11 @@ function westy_workflow_receive(PDO $pdo, array $settings, array $p, string $req
                 $pdo->commit(); return $result;
             }
             $result = westy_workflow_result($run, 'status', null) + array_intersect_key($p, array_flip(['event_key','tenant_slug','customer_id','alert_key'])); $pdo->commit(); return $result;
+        }
+        if ($takeback) {
+            if (!$run || !$ticket) throw new WestyWorkflowConflict('binding_changed');
+            $result = westy_workflow_takeback($pdo,$tid,$binding,$ticket,$run,$p,$requestHash,gmdate('Y-m-d H:i:s',$clock));
+            $pdo->commit(); return $result;
         }
         $now = gmdate('Y-m-d H:i:s');
         if (($p['schema_version'] ?? null) === 2) {
