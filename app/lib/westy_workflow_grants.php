@@ -3,6 +3,10 @@
 declare(strict_types=1);
 require_once __DIR__ . '/westy_workflow.php';
 
+const WESTY_TAKEBACK_MAX = 2;
+const WESTY_TAKEBACK_FIRST_SECONDS = 21600;
+const WESTY_TAKEBACK_NEXT_SECONDS = 86400;
+
 /** Ordinary SELECT privileges expose this table/enum/index metadata. No new definer or grant. */
 function westy_workflow_resume_schema_ready(PDO $pdo): void
 {
@@ -220,6 +224,105 @@ function westy_workflow_v2_replay(PDO $pdo, int $tenantId, array $p, string $req
     return westy_workflow_original_receipt($run,$accepted,$p['tenant_slug']);
 }
 
+/** Only a server-stored system issuer marks an automatic grant. */
+function westy_workflow_grant_issuer(array $grant): array
+{
+    $body = json_decode((string)($grant['create_response'] ?? ''),true);
+    if (($body['issuer'] ?? null) !== 'system') return ['issuer'=>'assignee','attempt'=>null];
+    return ['issuer'=>'system','attempt'=>is_int($body['attempt'] ?? null) ? $body['attempt'] : null];
+}
+
+function westy_workflow_handoff(PDO $pdo, int $tenantId, array $run): ?array
+{
+    return westy_workflow_row($pdo,"SELECT * FROM westy_workflow_receipts
+        WHERE tenant_id=? AND workflow_id=? AND version=? AND action='escalate'",[$tenantId,$run['id'],$run['version']]);
+}
+
+function westy_workflow_touched(PDO $pdo, int $tenantId, array $ticket, array $run, array $handoff, array $grants): bool
+{
+    if ($ticket['status'] !== 'open' || $ticket['merged_into_id'] !== null || $ticket['resolved_at'] !== null) return true;
+    foreach ($grants as $grant) {
+        if ((int)$grant['expected_version'] === (int)$run['version'] && $grant['cancelled_at'] !== null) return true;
+        if ($grant['pending_workflow_id'] !== null && westy_workflow_grant_issuer($grant)['issuer'] !== 'system') return true;
+    }
+    // A system-only merge can leave the target version intact, so lock the source-ticket read.
+    // A note's trigger takes the run lock after inserting the message. Read messages without locking them here.
+    $lock = westy_workflow_lock($pdo);
+    $scope = [$tenantId,$ticket['id'],$handoff['received_at']];
+    return westy_workflow_row($pdo,'SELECT id FROM tickets WHERE tenant_id=? AND merged_into_id=? AND resolved_at>=? LIMIT 1'.$lock,$scope) !== null
+        || westy_workflow_row($pdo,"SELECT m.id FROM messages m JOIN tickets t ON t.id=m.ticket_id
+            WHERE t.tenant_id=? AND t.id=? AND m.kind<>'system' AND m.created_at>=? LIMIT 1",$scope) !== null;
+}
+
+/** Record one system grant under the receiver's locks. Only resume can transfer the ticket. */
+function westy_workflow_takeback(PDO $pdo, int $tenantId, array $binding, array $ticket, array $run, array $p, string $requestHash, string $now): array
+{
+    if ((int)$run['client_id'] !== (int)$binding['client_id'] || (int)$run['client_id'] !== (int)$ticket['client_id']
+        || $run['alert_key'] !== $ticket['external_key']) throw new WestyWorkflowConflict('binding_changed');
+
+    // Lock the assignee before any grants, as in the assignee's create/cancel path.
+    $assignee = $ticket['assignee_id'] === null ? null : westy_workflow_staff($pdo,$tenantId,(int)$ticket['assignee_id']);
+    $lock = westy_workflow_lock($pdo);
+    $existing = westy_workflow_row($pdo,'SELECT * FROM westy_workflow_grants WHERE tenant_id=? AND grant_key=?'.$lock,[$tenantId,$p['grant_key']]);
+    if ($existing && (westy_workflow_grant_issuer($existing)['issuer'] !== 'system' || (int)$existing['workflow_id'] !== (int)$run['id']
+        || !hash_equals($existing['create_sha256'],$requestHash))) throw new WestyWorkflowConflict('version_conflict');
+
+    if ($run['state'] === 'human_owned') throw new WestyWorkflowConflict('ticket_touched');
+    if ($run['state'] !== 'needs_human' || $run['closed_at'] !== null || $run['evidence_sha256'] !== null || $run['job_id'] !== null
+        || westy_workflow_has_closure($pdo,$tenantId,(int)$run['id'])) throw new WestyWorkflowConflict('not_needs_human');
+    $handoff = westy_workflow_handoff($pdo,$tenantId,$run);
+    if (!$handoff) throw new WestyWorkflowConflict('not_needs_human');
+
+    $history = $pdo->prepare('SELECT expected_version,cancelled_at,pending_workflow_id,create_response,created_at FROM westy_workflow_grants
+        WHERE tenant_id=? AND workflow_id=? ORDER BY id'.$lock);
+    $history->execute([$tenantId,$run['id']]);
+    $grants = $history->fetchAll(PDO::FETCH_ASSOC);
+    if (westy_workflow_touched($pdo,$tenantId,$ticket,$run,$handoff,$grants)) throw new WestyWorkflowConflict('ticket_touched');
+    if (!$assignee) throw new WestyWorkflowConflict('not_needs_human');
+    if ($p['expected_version'] !== (int)$run['version']) throw new WestyWorkflowConflict('version_conflict');
+
+    if ($existing) {
+        if ((int)$existing['pending_workflow_id'] !== (int)$run['id'] || !westy_workflow_grant_matches($existing,$run,$ticket)) {
+            throw new WestyWorkflowConflict('version_conflict');
+        }
+        if (!westy_workflow_return_eligible($run,$ticket,$binding,$assignee)) throw new WestyWorkflowConflict('not_needs_human');
+    } else {
+        $prior = 0;
+        $windowStart = $handoff['received_at'];
+        foreach ($grants as $grant) {
+            if ($grant['pending_workflow_id'] !== null) throw new WestyWorkflowConflict('version_conflict');
+            if (westy_workflow_grant_issuer($grant)['issuer'] === 'system') {
+                $prior++;
+                $windowStart = $grant['created_at'];
+            }
+        }
+        if ($prior >= WESTY_TAKEBACK_MAX) throw new WestyWorkflowConflict('limit_reached');
+        if ($p['attempt'] !== $prior+1) throw new WestyWorkflowConflict('version_conflict');
+        $wait = $prior === 0 ? WESTY_TAKEBACK_FIRST_SECONDS : WESTY_TAKEBACK_NEXT_SECONDS;
+        if (strtotime($now.' UTC') - strtotime($windowStart.' UTC') < $wait) throw new WestyWorkflowConflict('too_soon');
+        if (!westy_workflow_return_eligible($run,$ticket,$binding,$assignee)) throw new WestyWorkflowConflict('not_needs_human');
+
+        $created = ['ok'=>true,'action'=>'takeback','issuer'=>'system','attempt'=>$p['attempt'],'grant_key'=>$p['grant_key'],
+            'expected_version'=>(int)$run['version'],'assignee_id'=>(int)$assignee['id'],
+            'handoff_at'=>str_replace(' ','T',$handoff['received_at']).'Z','created_at'=>str_replace(' ','T',$now).'Z'];
+        try {
+            $pdo->prepare('INSERT INTO westy_workflow_grants
+                (tenant_id,workflow_id,client_id,customer_id,ticket_id,workflow_key,alert_key,grant_key,assignee_id,expected_version,create_sha256,create_response,created_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
+                ->execute([$tenantId,$run['id'],$run['client_id'],$run['customer_id'],$run['ticket_id'],$run['workflow_key'],$run['alert_key'],
+                    $p['grant_key'],$assignee['id'],$run['version'],$requestHash,json_encode($created,JSON_THROW_ON_ERROR),$now]);
+        } catch (PDOException $error) {
+            if ($error->getCode() === '23000') throw new WestyWorkflowConflict('version_conflict',0,$error);
+            throw $error;
+        }
+    }
+    $result = westy_workflow_v2_status($pdo,$tenantId,$binding,$ticket,$run,$p);
+    if (($result['pending_grant']['grant_key'] ?? null) !== $p['grant_key']) throw new RuntimeException('workflow_v2_grant_unavailable');
+    $result['action'] = 'takeback';
+    $result['replayed'] = $existing !== null;
+    return $result;
+}
+
 /** Called under the service transaction's tenant/binding/ticket/workflow locks. No writes. */
 function westy_workflow_v2_status(PDO $pdo, int $tenantId, array $binding, array $ticket, array $run, array $p): array
 {
@@ -228,6 +331,12 @@ function westy_workflow_v2_status(PDO $pdo, int $tenantId, array $binding, array
     $pending = westy_workflow_row($pdo,'SELECT * FROM westy_workflow_grants WHERE tenant_id=? AND pending_workflow_id=? ORDER BY id'.westy_workflow_lock($pdo),[$tenantId,$run['id']]);
     $available = $pending && westy_workflow_return_eligible($run,$ticket,$binding,$actor) && westy_workflow_grant_matches($pending,$run,$ticket)
         && !westy_workflow_has_closure($pdo,$tenantId,(int)$run['id']);
+    $pendingGrant = null;
+    if ($available) {
+        $pendingGrant = ['grant_key'=>$pending['grant_key'],'assignee_id'=>(int)$pending['assignee_id'],
+            'expected_version'=>(int)$pending['expected_version'],'created_at'=>str_replace(' ','T',$pending['created_at']).'Z'];
+        if (westy_workflow_grant_issuer($pending)['issuer'] === 'system') $pendingGrant['issuer'] = 'system';
+    }
     $accepted = westy_workflow_row($pdo,"SELECT g.*,r.event_key,r.version,r.received_at,r.request_sha256,r.response_json FROM westy_workflow_grants g JOIN westy_workflow_receipts r ON r.tenant_id=g.tenant_id AND r.workflow_id=g.workflow_id AND r.event_key=g.consumed_event_key AND r.action='resume' WHERE g.tenant_id=? AND g.workflow_id=? AND g.consumed_at IS NOT NULL ORDER BY r.version DESC LIMIT 1",[$tenantId,$run['id']]);
     $original = $accepted ? westy_workflow_original_receipt($run,$accepted,$p['tenant_slug']) : null;
     return ['schema_version'=>2] + westy_workflow_result($run,'status',null)
@@ -237,8 +346,7 @@ function westy_workflow_v2_status(PDO $pdo, int $tenantId, array $binding, array
                 'assignee_id'=>$ticket['assignee_id'] === null ? null : (int)$ticket['assignee_id'],
                 'merged_into_id'=>$ticket['merged_into_id'] === null ? null : (int)$ticket['merged_into_id'],
                 'resolved_at'=>$ticket['resolved_at'] === null ? null : str_replace(' ','T',$ticket['resolved_at']).'Z'],
-            'pending_grant'=>$available ? ['grant_key'=>$pending['grant_key'],'assignee_id'=>(int)$pending['assignee_id'],
-                'expected_version'=>(int)$pending['expected_version'],'created_at'=>str_replace(' ','T',$pending['created_at']).'Z'] : null,
+            'pending_grant'=>$pendingGrant,
             'accepted_continuation'=>$accepted ? ['grant_key'=>$accepted['grant_key'],'continuation_key'=>$accepted['continuation_key'],
                 'event_key'=>$accepted['event_key'],'version'=>(int)$accepted['version'],'accepted_at'=>str_replace(' ','T',$accepted['received_at']).'Z',
                 'request_sha256'=>$accepted['request_sha256'],'original_receipt'=>$original] : null];
@@ -262,8 +370,12 @@ function westy_workflow_resume(PDO $pdo, int $tenantId, array $binding, ?array $
     $summary = function_exists('utf8_clean') ? utf8_clean($p['summary']) : $p['summary'];
     $pdo->prepare("UPDATE westy_workflows SET state='working',version=?,summary=?,updated_at=? WHERE tenant_id=? AND id=?")
         ->execute([$run['version'],$summary,$now,$tenantId,$run['id']]);
+    $issuer = westy_workflow_grant_issuer($grant);
+    $message = $issuer['issuer'] === 'system'
+        ? 'Westy took this ticket back automatically (try '.$issuer['attempt'].' of '.WESTY_TAKEBACK_MAX.', grant '.$grant['grant_key'].'). Nobody had worked on it since the handoff. Milepost confirmed the prior commands were not dispatched. Westy resume: '.$summary
+        : 'Technician #'.$grant['assignee_id'].' requested return to Westy (grant '.$grant['grant_key'].'). Milepost confirmed the prior commands were not dispatched. Westy resume: '.$summary;
     $pdo->prepare('INSERT INTO messages(ticket_id,author_name,kind,body) VALUES (?,?,?,?)')
-        ->execute([$ticket['id'],'Westy workflow','system','Technician #'.$grant['assignee_id'].' requested return to Westy (grant '.$grant['grant_key'].'). Milepost confirmed the prior commands were not dispatched. Westy resume: '.$summary]);
+        ->execute([$ticket['id'],'Westy workflow','system',$message]);
     $result = ['schema_version'=>2] + westy_workflow_result($run,'resume',$p['event_key'])
         + array_intersect_key($p,array_flip(['event_key','tenant_slug','customer_id','alert_key','grant_key','continuation_key']))
         + ['accepted_at'=>str_replace(' ','T',$now).'Z','request_sha256'=>$requestHash];

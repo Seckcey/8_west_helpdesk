@@ -23,8 +23,23 @@ function ww_sql(PDO $pdo,string $file): void {
     }
     if (trim($buffer)!=='') throw new RuntimeException('Unterminated SQL');
 }
+function ww_wait_for_race_locks(PDO $server, array $ids, ?string $table = null): void {
+    $placeholders=implode(',',array_fill(0,count($ids),'?'));
+    $sql="SELECT COUNT(DISTINCT t.PROCESSLIST_ID) FROM performance_schema.data_lock_waits w
+        JOIN performance_schema.threads t ON t.THREAD_ID=w.REQUESTING_THREAD_ID WHERE t.PROCESSLIST_ID IN ($placeholders)";
+    $args=$ids;
+    if ($table !== null) {
+        $sql.=' AND EXISTS (SELECT 1 FROM performance_schema.data_locks l WHERE l.ENGINE=w.ENGINE
+            AND l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID AND l.OBJECT_SCHEMA=DATABASE() AND l.OBJECT_NAME=?)';
+        $args[]=$table;
+    }
+    $waiting=$server->prepare($sql);
+    $deadline=microtime(true)+8;
+    do { $waiting->execute($args); $count=(int)$waiting->fetchColumn(); if ($count===count($ids)) break; usleep(20000); } while (microtime(true)<$deadline);
+    ww_check($count===count($ids),'every race connection demonstrably waits at InnoDB lock'.($table === null ? '' : ' on '.$table));
+}
 /** Real independent connections wait at the common lock; infrastructure errors cannot pass a race. */
-function ww_race(PDO $server, array $login, array $settings, array $jobs, ?int $humanTicket = null): array {
+function ww_race(PDO $server, array $login, array $settings, array $jobs, ?int $humanTicket = null, ?int $holdAssignee = null): array {
     $code = <<<'PHP'
 require $argv[1];
 $in=json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);
@@ -33,14 +48,27 @@ $db->exec("SET time_zone='+00:00'"); $db->exec('SET innodb_lock_wait_timeout=15'
 echo $db->query('SELECT CONNECTION_ID()')->fetchColumn()."\n"; flush();
 try {
   $j=$in['job'];
-  $r=$j['kind']==='grant' ? westy_workflow_grant_action($db,1,1,$j['p'])
-    : westy_workflow_receive($db,$in['settings'],westy_workflow_request($j['raw']),hash('sha256',$j['raw']));
+  if ($j['kind']==='note') {
+    $db->beginTransaction();
+    $ticket=westy_workflow_row($db,'SELECT id FROM tickets WHERE tenant_id=? AND id=?',[1,$j['ticket_id']]);
+    if (!$ticket) throw new RuntimeException('Missing note ticket');
+    $db->prepare("INSERT INTO messages(ticket_id,author_name,kind,body,created_at) VALUES(?,'Technician','note',?,UTC_TIMESTAMP())")->execute([$ticket['id'],$j['body']]);
+    $r=['message_id'=>(int)$db->lastInsertId()];
+    // Pause before commit when the note goes first. Its real AFTER INSERT trigger already owns the run lock.
+    westy_workflow_row($db,'SELECT id FROM users WHERE tenant_id=? AND id=? FOR UPDATE',[1,$j['assignee_id']]);
+    $db->commit();
+  } elseif ($j['kind']==='grant') {
+    $r=westy_workflow_grant_action($db,1,1,$j['p']);
+  } else {
+    $r=westy_workflow_receive($db,$in['settings'],westy_workflow_request($j['raw'],$j['clock']??null),hash('sha256',$j['raw']),$j['clock']??null);
+  }
   echo json_encode(['result'=>$r],JSON_THROW_ON_ERROR);
 } catch (WestyWorkflowConflict $e) { echo json_encode(['conflict'=>$e->getMessage()],JSON_THROW_ON_ERROR); }
 PHP;
     $children=[]; $server->beginTransaction();
     try {
-        if ($humanTicket !== null) $server->prepare("UPDATE tickets SET priority='urgent' WHERE tenant_id=1 AND id=?")->execute([$humanTicket]);
+        if ($holdAssignee !== null) westy_workflow_row($server,'SELECT id FROM users WHERE tenant_id=? AND id=? FOR UPDATE',[1,$holdAssignee]);
+        elseif ($humanTicket !== null) $server->prepare("UPDATE tickets SET priority='urgent' WHERE tenant_id=1 AND id=?")->execute([$humanTicket]);
         else $server->query('SELECT id FROM tenants WHERE id=1 FOR UPDATE')->fetchColumn();
         foreach ($jobs as $job) {
             $process=proc_open([PHP_BINARY,'-r',$code,__DIR__.'/../lib/westy_workflow_grants.php'],[0=>['pipe','r'],1=>['pipe','w'],2=>['pipe','w']],$pipes);
@@ -50,12 +78,12 @@ PHP;
             $id=(int)trim((string)fgets($pipes[1]));
             $children[]=[$process,$pipes,$id];
             if ($id<1) throw new RuntimeException('race connection missing');
+            if ($holdAssignee !== null) {
+                // Start the second writer only once the first owns the run. Release it only once the second needs that run.
+                ww_wait_for_race_locks($server,[$id],count($children)===1 ? 'users' : 'westy_workflows');
+            }
         }
-        $ids=array_column($children,2); $placeholders=implode(',',array_fill(0,count($ids),'?'));
-        $waiting=$server->prepare("SELECT COUNT(DISTINCT t.PROCESSLIST_ID) FROM performance_schema.data_lock_waits w JOIN performance_schema.threads t ON t.THREAD_ID=w.REQUESTING_THREAD_ID WHERE t.PROCESSLIST_ID IN ($placeholders)");
-        $deadline=microtime(true)+8;
-        do { $waiting->execute($ids); $count=(int)$waiting->fetchColumn(); if ($count===count($ids)) break; usleep(20000); } while (microtime(true)<$deadline);
-        ww_check($count===count($ids),'every race connection demonstrably waits at InnoDB lock');
+        ww_wait_for_race_locks($server,array_column($children,2));
         $server->commit(); $results=[];
         foreach ($children as [$process,$pipes,$id]) {
             $out=stream_get_contents($pipes[1]); $err=stream_get_contents($pipes[2]);
@@ -73,6 +101,78 @@ PHP;
         }
     }
 }
+function ww_takeback_mysql(PDO $server, PDO $runtime, array $login, array $settings, array $base): void {
+    [$local,$resume,$status]=ww_human_case($runtime,$settings,$base,30000);
+    $at=ww_handoff_time($runtime,1,$local)+21600;
+    $first=ww_takeback($status,2,30010,1,$at);
+    $granted=ww_send_at($runtime,$settings,$first,$at);
+    ww_check($granted['pending_grant']['issuer']==='system' && !$granted['replayed']
+        && ww_send_at($runtime,$settings,$first,$at)===array_replace($granted,['replayed'=>true]),'takeback on real schema: DML creates and replays');
+    $accepted=ww_send($runtime,$settings,array_replace($resume,['grant_key'=>$first['grant_key']]));
+    westy_workflow_resume_schema_ready($runtime);
+    ww_check($accepted['version']===3 && ww_same(ww_send($runtime,$settings,$status)['accepted_continuation']['original_receipt'],$accepted)
+        && str_contains(ww_last_message($runtime,1,$local['ticket_id'])['body'],'try 1 of 2'),'DML runtime resumes the system grant and the existing schema check passes');
+
+    foreach (['merge-out','message kind update'] as $i=>$kind) {
+        $seed=30100+$i*20;
+        [$touched,,$fresh]=ww_human_case($runtime,$settings,$base,$seed);
+        $at=ww_handoff_time($runtime,1,$touched)+21600;
+        if ($kind==='merge-out') {
+            $runtime->prepare("UPDATE tickets SET merged_into_id=?,status='resolved',resolved_at=UTC_TIMESTAMP() WHERE tenant_id=? AND id=?")
+                ->execute([$local['ticket_id'],1,$touched['ticket_id']]);
+        } else {
+            $runtime->prepare("UPDATE messages m JOIN tickets t ON t.id=m.ticket_id SET m.kind='note'
+                WHERE t.tenant_id=? AND t.id=? AND m.kind='system' AND m.body LIKE 'Westy escalate:%'")->execute([1,$touched['ticket_id']]);
+        }
+        $request=ww_takeback($fresh,2,$seed+10,1,$at);
+        ww_error(fn()=>ww_send_at($runtime,$settings,$request,$at),'ticket_touched','takeback real triggers: '.$kind);
+        $current=ww_send($runtime,$settings,$fresh);
+        ww_check($current['state']==='human_owned' && $current['version']===3 && $current['pending_grant']===null,'real '.$kind.' took ownership');
+    }
+    foreach (['takeback','assignee'] as $i=>$competitor) {
+        $seed=30200+$i*30;
+        [$assignee,,$fresh]=ww_human_case($runtime,$settings,$base,$seed);
+        $at=ww_handoff_time($runtime,1,$assignee)+21600;
+        $request=ww_takeback($fresh,2,$seed+10,1,$at);
+        $job=['kind'=>'takeback','raw'=>json_encode($request,JSON_THROW_ON_ERROR),'clock'=>$at];
+        $other=$competitor==='assignee' ? ['kind'=>'grant','p'=>$assignee]
+            : ['kind'=>'takeback','raw'=>json_encode(ww_takeback($fresh,2,$seed+12,1,$at),JSON_THROW_ON_ERROR),'clock'=>$at];
+        $race=ww_race($server,$login,$settings,[$job,$other]);
+        $wins=array_column($race,'result'); $losses=array_column($race,'conflict');
+        ww_check(count($wins)===1 && count($losses)===1,'takeback race commits exactly one grant against '.$competitor);
+        $system=$wins[0]['action']==='takeback';
+        $conflict=$competitor==='takeback' ? 'version_conflict' : ($system ? 'pending_grant_exists' : 'ticket_touched');
+        $winner=$system ? $wins[0]['pending_grant']['grant_key'] : $wins[0]['grant_key'];
+        $counts=westy_workflow_row($runtime,'SELECT COUNT(*) AS total,COUNT(pending_workflow_id) AS pending FROM westy_workflow_grants
+            WHERE tenant_id=? AND workflow_key=?',[1,$assignee['workflow_key']]);
+        ww_check($losses===[$conflict] && (int)$counts['total']===1 && (int)$counts['pending']===1
+            && ww_send($runtime,$settings,$fresh)['pending_grant']['grant_key']===$winner,'takeback race leaves only the winner pending against '.$competitor);
+    }
+    foreach (['note first','takeback first'] as $i=>$order) {
+        $seed=30500+$i*20;
+        [$local,,$status]=ww_human_case($runtime,$settings,$base,$seed);
+        $at=ww_handoff_time($runtime,1,$local)+21600;
+        $request=ww_takeback($status,2,$seed+10,1,$at);
+        $takeback=['kind'=>'takeback','raw'=>json_encode($request,JSON_THROW_ON_ERROR),'clock'=>$at];
+        $note=['kind'=>'note','assignee_id'=>1,'ticket_id'=>$local['ticket_id'],'body'=>'Technician note during takeback'];
+        if ($order==='note first') {
+            [$written,$reply]=ww_race($server,$login,$settings,[$note,$takeback],holdAssignee:1);
+            ww_check($reply===['conflict'=>'ticket_touched'],'a takeback waiting on a note refuses after the note commits');
+        } else {
+            [$reply,$written]=ww_race($server,$login,$settings,[$takeback,$note],holdAssignee:1);
+            ww_check(($reply['result']['pending_grant']['grant_key']??null)===$request['grant_key'],'a takeback holding the run commits before the waiting note');
+        }
+        $saved=westy_workflow_row($runtime,"SELECT m.kind,m.body FROM messages m JOIN tickets t ON t.id=m.ticket_id
+            WHERE t.tenant_id=? AND t.id=? AND m.id=?",[1,$local['ticket_id'],$written['result']['message_id']]);
+        $storedGrant=westy_workflow_row($runtime,'SELECT grant_key FROM westy_workflow_grants WHERE tenant_id=? AND workflow_key=?',[1,$local['workflow_key']]);
+        ww_check($storedGrant===($order==='note first' ? null : ['grant_key'=>$request['grant_key']]),'only a takeback that committed before the note leaves a grant');
+        $current=ww_send($runtime,$settings,$status);
+        ww_check($saved===['kind'=>'note','body'=>$note['body']] && $current['state']==='human_owned'
+            && $current['version']===3 && $current['pending_grant']===null,'tech note commits and takes ownership: '.$order);
+    }
+    ww_takeback_tenants($runtime,$settings,$base,30300);
+}
+
 /** Exact shipped endpoints, real auth/CSRF/HMAC and DML DB login; only synthetic session files. */
 function ww_http(PDO $pdo, array $config, array $base, callable $installCloseNoAction, callable $grantCloseNoAction): void {
     $dir=sys_get_temp_dir().'/safeharbor-workflow-http-'.bin2hex(random_bytes(8)); $process=null;
@@ -115,6 +215,12 @@ function ww_http(PDO $pdo, array $config, array $base, callable $installCloseNoA
             $raw=json_encode($p,JSON_THROW_ON_ERROR); $ts=(string)time();
             return $send('/api/svc/westy_workflow.php',$raw,['X-8W-Service: milepost-workflow','X-8W-Timestamp: '.$ts,'X-8W-Signature: '.hash_hmac('sha256',WESTY_WORKFLOW_CONTEXT."\n".$ts."\n".$raw,$config['westy_workflow']['hmac_secret'])]);
         };
+        [$handoff,,$takebackStatus]=ww_human_case($pdo,$config['westy_workflow'],$base,30400);
+        $takeback=ww_takeback($takebackStatus,$handoff['expected_version'],30410,1,time());
+        $beforeTakeback=ww_snapshot($pdo);
+        ww_check($signed($takeback)===[409,'{"ok":false,"error":"too_soon"}'],'takeback HTTP shapes: exact signed 409 before six hours');
+        ww_check($signed($takeback+['extra'=>null])===[422,'{"ok":false,"error":"invalid_fields"}'],'takeback HTTP shapes: fourteen keys return 422');
+        ww_check(ww_snapshot($pdo)===$beforeTakeback,'signed takeback refusals write nothing');
         ww_check($send('/api/svc/westy_workflow.php',json_encode($status))[0]===401,'unsigned v2 cannot read intent');
         [$code,$result]=$signed($status); $read=json_decode($result,true,32,JSON_THROW_ON_ERROR);
         ww_check($code===200 && count($read)===18 && $read['schema_version']===2 && $read['pending_grant']['grant_key']===$grant['grant_key'],'signed exact v2 status interoperates over actual receiver');
@@ -274,6 +380,7 @@ try {
     westy_workflow_resume_schema_ready($runtime);
     ww_check(ww_snapshot($pdo)===$beforeReplay,'partial-schema qualification preserves all business rows');
     $login=['dsn'=>"mysql:host=$host;port=$port;dbname=$database;charset=utf8mb4",'user'=>$runtimeName,'pass'=>$runtimePassword];
+    ww_takeback_mysql($pdo,$runtime,$login,$settings,$p);
     [$raceGrant,$raceResume,$raceStatus]=ww_human_case($pdo,$settings,$p,7000);
     $competing=array_replace($raceGrant,['grant_key'=>ww_key(7010)]);
     $race=ww_race($pdo,$login,$settings,[['kind'=>'grant','p'=>$raceGrant],['kind'=>'grant','p'=>$competing]]);
