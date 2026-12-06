@@ -248,14 +248,14 @@ $before=ww_snapshot($pdo);
 $rawResume=" \n".json_encode($resume,JSON_THROW_ON_ERROR)."\n";
 $resumeHash=hash('sha256',$rawResume);
 $accepted=westy_workflow_receive($pdo,$settings,westy_workflow_request($rawResume),$resumeHash);
-// Captured from the original receiver. Only the wall-clock second varies between runs.
+// Captured from the original receiver. Substitute only the allocated ticket ID and the UTC creation time.
 $createdRow=westy_workflow_row($pdo,'SELECT created_at FROM westy_workflow_grants WHERE tenant_id=? AND grant_key=?',[1,$create['grant_key']]);
 $createdUtc=str_replace(' ','T',$createdRow['created_at']).'Z';
-$createBytes='{"ok":true,"action":"create","ticket_id":6,"workflow_key":"00000bb9-aaaa-4aaa-8aaa-aaaaaaaaaaaa","grant_key":"00000bbc-aaaa-4aaa-8aaa-aaaaaaaaaaaa","expected_version":2,"assignee_id":1,"grant_state":"pending","created_at":"2026-12-06T19:37:27Z","cancelled_at":null}';
-$pendingBytes='{"grant_key":"00000bbc-aaaa-4aaa-8aaa-aaaaaaaaaaaa","assignee_id":1,"expected_version":2,"created_at":"2026-12-06T19:37:27Z"}';
+$createBytes='{"ok":true,"action":"create","ticket_id":%d,"workflow_key":"00000bb9-aaaa-4aaa-8aaa-aaaaaaaaaaaa","grant_key":"00000bbc-aaaa-4aaa-8aaa-aaaaaaaaaaaa","expected_version":2,"assignee_id":1,"grant_state":"pending","created_at":"%s","cancelled_at":null}';
+$pendingBytes='{"grant_key":"00000bbc-aaaa-4aaa-8aaa-aaaaaaaaaaaa","assignee_id":1,"expected_version":2,"created_at":"%s"}';
 $messageBytes='{"author_name":"Westy workflow","kind":"system","body":"Technician #1 requested return to Westy (grant 00000bc3-aaaa-4aaa-8aaa-aaaaaaaaaaaa). Milepost confirmed the prior commands were not dispatched. Westy resume: Prior commands confirmed unsent; non-executing intent frozen."}';
-ww_check(json_encode($create,JSON_THROW_ON_ERROR)===str_replace('2026-12-06T19:37:27Z',$createdUtc,$createBytes),'assignee grant byte-identical create');
-ww_check(json_encode($s['pending_grant'],JSON_THROW_ON_ERROR)===str_replace('2026-12-06T19:37:27Z',$createdUtc,$pendingBytes),'assignee grant byte-identical status');
+ww_check(json_encode($create,JSON_THROW_ON_ERROR)===sprintf($createBytes,$local['ticket_id'],$createdUtc),'assignee grant byte-identical create');
+ww_check(json_encode($s['pending_grant'],JSON_THROW_ON_ERROR)===sprintf($pendingBytes,$createdUtc),'assignee grant byte-identical status');
 ww_check(json_encode(ww_last_message($pdo,1,$local['ticket_id']),JSON_THROW_ON_ERROR)===$messageBytes,'assignee grant byte-identical resume message');
 $keys=array_keys($accepted); $expected=$fixture['resume_response_fields']; sort($keys); sort($expected);
 ww_check($keys===$expected && count($accepted)===18,'resume exact frozen response shape');
@@ -407,6 +407,19 @@ function ww_takeback_grant_cases(PDO $pdo, array $settings, array $base, array $
     ww_check($message===['author_name'=>'Westy workflow','kind'=>'system','body'=>'Westy took this ticket back automatically (try 1 of 2, grant '.
         $request['grant_key'].'). Nobody had worked on it since the handoff. Milepost confirmed the prior commands were not dispatched. Westy resume: '.$resume['summary']],
         'system resume message');
+
+    [$changed,,$fresh]=ww_human_case($pdo,$settings,$base,20150);
+    $at=ww_handoff_time($pdo,1,$changed)+21600;
+    $request=ww_takeback($fresh,2,20160,1,$at);
+    ww_send_at($pdo,$settings,$request,$at);
+    $pdo->prepare('UPDATE westy_workflows SET job_completed_at=? WHERE tenant_id=? AND ticket_id=?')->execute([gmdate('Y-m-d H:i:s',$at),1,$changed['ticket_id']]);
+    $before=ww_snapshot($pdo);
+    try {
+        ww_send_at($pdo,$settings,$request,$at+1);
+        throw new RuntimeException('Ineligible takeback replay succeeded');
+    } catch (WestyWorkflowConflict $error) {
+        ww_check($error->getMessage()==='not_needs_human' && ww_snapshot($pdo)===$before,'ineligible pending grant replay returns a 409 conflict without writes');
+    }
 }
 
 function ww_takeback_touch_cases(PDO $pdo, array $settings, array $base): void {
@@ -437,6 +450,12 @@ function ww_takeback_touch_cases(PDO $pdo, array $settings, array $base): void {
         ww_error(fn()=>ww_send_at($pdo,$settings,$request,$at),'ticket_touched','takeback ticket_touched: '.$kind);
         ww_check(ww_snapshot($pdo)===$before,'refused takeback preserves '.$kind);
     }
+    [$local,,$status]=ww_human_case($pdo,$settings,$base,20400);
+    $handoff=ww_handoff_time($pdo,1,$local); $at=$handoff+21600;
+    $pdo->prepare("INSERT INTO tickets(tenant_id,client_id,merged_into_id,status,resolved_at) VALUES(?,?,?,'resolved',?)")
+        ->execute([1,1,$local['ticket_id'],gmdate('Y-m-d H:i:s',$handoff-1)]);
+    $request=ww_takeback($status,2,20410,1,$at);
+    ww_check(ww_send_at($pdo,$settings,$request,$at)['pending_grant']['grant_key']===$request['grant_key'],'a ticket merged in before handoff permits takeback');
 }
 
 function ww_takeback_state_cases(PDO $pdo, array $settings, array $base, array $status): void {
@@ -512,6 +531,8 @@ function ww_takeback_windows(PDO $pdo, array $settings, array $base, array $stat
         $again=ww_send($pdo,$settings,array_replace($escalate,['event_key'=>ww_key($seed+30),'expected_version'=>$accepted['version'],'occurred_at'=>gmdate('Y-m-d\TH:i:s\Z')]));
         $newHandoff=ww_handoff_time($pdo,1,['ticket_id'=>$ticketId,'workflow_key'=>$fresh['workflow_key']]);
         ww_check($secondAt>=$newHandoff && $secondAt-$newHandoff<21600,'fixture has a recent second handoff at the 24h deadline');
+        $repeatedFirst=ww_takeback($fresh,$again['version'],$seed+35,1,$secondAt);
+        ww_error(fn()=>ww_send_at($pdo,$settings,$repeatedFirst,$secondAt),'version_conflict','new handoff with one prior system grant rejects attempt 1');
         ww_error(fn()=>ww_send_at($pdo,$settings,$first,$firstAt),'version_conflict','old grant cannot replay on a new handoff');
         $early=ww_takeback($fresh,$again['version'],$seed+40,2,$secondAt-1);
         ww_error(fn()=>ww_send_at($pdo,$settings,$early,$secondAt-1),'too_soon','takeback 24h window refuses one second early');

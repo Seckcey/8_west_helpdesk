@@ -245,12 +245,13 @@ function westy_workflow_touched(PDO $pdo, int $tenantId, array $ticket, array $r
         if ((int)$grant['expected_version'] === (int)$run['version'] && $grant['cancelled_at'] !== null) return true;
         if ($grant['pending_workflow_id'] !== null && westy_workflow_grant_issuer($grant)['issuer'] !== 'system') return true;
     }
-    // Use current reads after acquiring the ticket lock. A system-only merge can leave the target version intact.
+    // A system-only merge can leave the target version intact, so lock the source-ticket read.
+    // A note's trigger takes the run lock after inserting the message. Read messages without locking them here.
     $lock = westy_workflow_lock($pdo);
     $scope = [$tenantId,$ticket['id'],$handoff['received_at']];
     return westy_workflow_row($pdo,'SELECT id FROM tickets WHERE tenant_id=? AND merged_into_id=? AND resolved_at>=? LIMIT 1'.$lock,$scope) !== null
         || westy_workflow_row($pdo,"SELECT m.id FROM messages m JOIN tickets t ON t.id=m.ticket_id
-            WHERE t.tenant_id=? AND t.id=? AND m.kind<>'system' AND m.created_at>=? LIMIT 1".$lock,$scope) !== null;
+            WHERE t.tenant_id=? AND t.id=? AND m.kind<>'system' AND m.created_at>=? LIMIT 1",$scope) !== null;
 }
 
 /** Record one system grant under the receiver's locks. Only resume can transfer the ticket. */
@@ -284,6 +285,7 @@ function westy_workflow_takeback(PDO $pdo, int $tenantId, array $binding, array 
         if ((int)$existing['pending_workflow_id'] !== (int)$run['id'] || !westy_workflow_grant_matches($existing,$run,$ticket)) {
             throw new WestyWorkflowConflict('version_conflict');
         }
+        if (!westy_workflow_return_eligible($run,$ticket,$binding,$assignee)) throw new WestyWorkflowConflict('not_needs_human');
     } else {
         $prior = 0;
         $windowStart = $handoff['received_at'];
