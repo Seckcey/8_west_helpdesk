@@ -251,8 +251,9 @@ function westy_workflow_close_self_recovered(PDO $pdo, int $tenantId, array $bin
         alert_resolved_at=?,closed_at=?,updated_at=? WHERE tenant_id=? AND id=?")
         ->execute([$run['state'],$run['version'],$summary,$p['evidence_sha256'],gmdate('Y-m-d H:i:s',strtotime($p['alert_resolved_at'])),
             $now,$now,$tenantId,$run['id']]);
-    $pdo->prepare("INSERT INTO messages(ticket_id,author_name,kind,body) SELECT id,'Westy workflow','system',? FROM tickets WHERE tenant_id=? AND id=?")
-        ->execute(['Westy close_self_recovered: '.$summary,$tenantId,$ticketId]);
+    // Migration 018's message trigger updates tickets. Use the ticket ID already locked for this tenant.
+    $pdo->prepare("INSERT INTO messages(ticket_id,author_name,kind,body) VALUES(?,'Westy workflow','system',?)")
+        ->execute([$ticketId,'Westy close_self_recovered: '.$summary]);
     $result = westy_workflow_self_recovered_result($run,$p);
     // Keep the legacy no-charge receipt class for rollback and immutable closure lookups.
     $pdo->prepare("INSERT INTO westy_workflow_receipts(tenant_id,workflow_id,event_key,request_sha256,action,version,response_json,received_at)
