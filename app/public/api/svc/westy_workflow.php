@@ -10,7 +10,9 @@ catch (RuntimeException) { json_out(['ok'=>false,'error'=>'workflow unavailable'
 $raw = (string)file_get_contents('php://input', false, null, 0, 16385);
 if (!westy_workflow_authenticated($settings, ['service'=>$_SERVER['HTTP_X_8W_SERVICE'] ?? '', 'timestamp'=>$_SERVER['HTTP_X_8W_TIMESTAMP'] ?? '', 'signature'=>$_SERVER['HTTP_X_8W_SIGNATURE'] ?? ''], $raw)) json_out(['ok'=>false,'error'=>'unauthorized'],401);
 try {
-    $payload = westy_workflow_request($raw, requireCloseNoAction: static fn()=>westy_workflow_schema_ready(db(),'close_no_action'));
+    $payload = westy_workflow_request($raw,
+        requireCloseNoAction: static fn()=>westy_workflow_schema_ready(db(),'close_no_action'),
+        requireCloseSelfRecovered: static fn()=>westy_workflow_schema_ready(db(),'close_self_recovered'));
     $result = westy_workflow_receive(db(),$settings,$payload,hash('sha256',$raw));
     json_out($result);
 } catch (WestyWorkflowConflict $error) { json_out(['ok'=>false,'error'=>$error->getMessage()],409); }

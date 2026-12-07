@@ -41,7 +41,14 @@ $check = static function (bool $ok, string $name) use (&$checks): void {
 };
 
 try {
-    foreach (['schema.sql', 'migrations/001_mail_queue.sql', 'migrations/002_svc_intake.sql',
+    // The historical lock control restores migration 041. Run it on its own schema before upgrading to 042.
+    mkdir($runtime, 0700, true);
+    $schema = explode('-- BEGIN WESTY SELF-RECOVERED CLOSURE (042)', file_get_contents($app . '/db/schema.sql'), 2);
+    if (count($schema) !== 2) throw new RuntimeException('Missing 042 fresh-install block');
+    file_put_contents($runtime . '/through-041.sql', $schema[0]);
+    file_put_contents($runtime . '/from-042.sql', $schema[1]);
+    test_execute_sql_file($pdo, $runtime . '/through-041.sql');
+    foreach (['migrations/001_mail_queue.sql', 'migrations/002_svc_intake.sql',
         'migrations/009_support_intake.sql', 'migrations/018_ticket_auto_close_eligibility.sql'] as $file) {
         test_execute_sql_file($pdo, $app . '/db/' . $file);
     }
@@ -97,6 +104,7 @@ try {
     $timeLogin = ["mysql:host=$host;port=$port;dbname=$database;charset=utf8mb4", $limitedUser, $limitedPass];
     westy_time_lock_checks($pdo, $timeLogin, $check);
     $pdo->exec("GRANT EXECUTE ON FUNCTION `$database`.westy_close_no_action_schema_health TO '$limitedUser'@'%'");
+    test_execute_sql_file($pdo, $runtime . '/from-042.sql');
 
     // Staff sessions are files: one per person, each with its own CSRF token.
     $sessions = [];
@@ -130,7 +138,6 @@ try {
         for ($n = 0; $n < 100; $n++) { $probe = @stream_socket_client('tcp://' . $listen, $errno, $errstr, 0.1); if ($probe) { fclose($probe); break; } usleep(20000); }
         return [$server, $listen];
     };
-    mkdir($runtime, 0700, true);
     [$process, $fullAddress] = $start('full', $user, $pass);
     [$limitedProcess, $limitedAddress] = $start('limited', $limitedUser, $limitedPass);
     $address = $fullAddress;   // which copy the requests below go to
@@ -767,6 +774,25 @@ try {
     }
     $check((int)$pdo->query('SELECT COUNT(*) FROM time_entries WHERE tenant_id=3 AND ticket_id=7104')->fetchColumn() === 0
         && $pdo->query($state)->fetchColumn() === 'closed_no_action', 'reopening, replying and first time attempts preserve the final workflow and zero time');
+
+    $pdo->exec("INSERT INTO tickets(id,tenant_id,client_id,subject,channel,status,external_key,auto_close_eligible,sla_due_at)
+        VALUES(7110,3,31,'Recovered alert','alert','open','alert:7110',1,UTC_TIMESTAMP())");
+    westy_time_send($receiver,westy_time_event(7110,'claim'));
+    $self = array_replace(westy_time_event(7110,'close_self_recovered'),['verification_method'=>'alert_self_recovery',
+        'evidence_sha256'=>str_repeat('b',64),'alert_resolved_at'=>gmdate('Y-m-d\TH:i:s\Z',time()-901)]);
+    $raw = json_encode($self,JSON_THROW_ON_ERROR);
+    $parsed = westy_workflow_request($raw,requireCloseSelfRecovered:static fn()=>westy_workflow_schema_ready($receiver,'close_self_recovered'));
+    westy_workflow_receive($receiver,['enabled'=>true,'hmac_secret'=>str_repeat('x',32)],$parsed,hash('sha256',$raw));
+    [$status,$result] = $act(301,['id'=>7110,'field'=>'priority','value'=>'high']);
+    $check($status===200 && ($result['time_entry_refusal']??null)===$message
+        && str_contains($result['closed_workflow_card']??'','Alert recovered by itself'),'a stale ticket tab receives the self-recovery heading and time refusal');
+    $x = $page(301,7110);
+    $check($text($x,'//*[@id="westy-workflow-title"]')==='Alert recovered by itself' && $x->query('//*[@id="timer-btn"]')->length===0
+        && str_contains($text($x,'//*[@id="reply-form"]'),$message),'the reloaded ticket explains its self-recovery and time restriction');
+    $in = ['source'=>'timer','entry_key'=>'closed-api-timer-7110','ticket_id'=>7110]+$facts;
+    $r = $http('POST','/api/timer.php',301,json_encode($in),['Content-Type: application/json','X-CSRF: '.$sessions[301]['csrf']]);
+    $check($r['status']===409 && json_decode($r['body'],true)===['ok'=>false,'error'=>$message,'code'=>'ticket_closed_no_action'],
+        'self-recovery returns the same permanent time refusal');
 
     echo "PASS: $checks ticket action checks\n";
 } catch (Throwable $error) {

@@ -27,6 +27,10 @@ owner_check(array_column($closedRows,'closed_no_action') === [false,true,true,fa
     'time controls follow terminal workflows on waiting and assigned tickets in the exact tenant');
 owner_check(westy_workflow_ticket_owners($pdo,1,[array_replace($rows[1],['client_id'=>12])])[0]['closed_no_action'] === false,
     'a mismatched client cannot see the no-action time restriction');
+$pdo->exec("UPDATE westy_workflows SET state='closed_self_recovered' WHERE ticket_id IN (2,3,4)");
+$selfRows = westy_workflow_ticket_owners($pdo,1,$rows);
+owner_check(array_column($selfRows,'closed_no_action')===[false,true,true,false,false,false,false]
+    && !$selfRows[1]['westy_owned'],'self-recovered tickets keep the tenant-scoped time restriction after assignment or reopening');
 $pdo->exec("UPDATE westy_workflows SET state='working' WHERE ticket_id IN (2,3,4)");
 owner_check(count($decorated)===count($rows),'all existing queue rows and order remain');
 owner_check(westy_workflow_ticket_owners($pdo,2,[$rows[3]])[0]['westy_owned']===true,'second tenant independently sees its own service owner');

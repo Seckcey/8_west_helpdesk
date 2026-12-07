@@ -90,7 +90,7 @@ if ($ticket) {
     }
 }
 
-$closedNoAction = ($westyWorkflow['state'] ?? null) === 'closed_no_action';
+$closedNoAction = in_array($westyWorkflow['state'] ?? null, WESTY_WORKFLOW_NO_CHARGE_STATES, true);
 if (!$ticket) {
     page_top($user, 'Not found', 'queue');
     echo '<div class="page"><div class="card empty"><p>There is no ticket #' . $id . ' here. It may have been deleted, or the link may be wrong.</p><a class="link" href="/">Back to the queue</a></div></div>';

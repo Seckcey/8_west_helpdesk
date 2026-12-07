@@ -229,6 +229,17 @@ $noSend=static function(PDO $db,array $settings,string $state,string $reason) us
 };
 // Even an inconsistent old handoff with otherwise chargeable recovery, a passed QA seal,
 // and a verified service code can never dispatch against a no-action workflow.
+$selfDb=wb_ai_database();
+$selfDb->exec("UPDATE westy_workflows SET state='closed_self_recovered'");
+wb_error(fn()=>$build($selfDb,$aiCovered),'workflow_not_billable');
+$selfDb->sqliteCreateFunction('westy_work_log_schema_health',static fn():int=>1,0);
+$selfDb->sqliteCreateFunction('UTC_TIMESTAMP',static fn():string=>'2026-12-01 00:00:00',0);
+$selfDb->exec("DELETE FROM westy_workflow_v4_receipts; DELETE FROM westy_workflow_log_state;
+    UPDATE westy_billing_outbox SET state='qa_pending',created_at='2026-11-01 00:00:00',next_attempt_at=NULL");
+wb_check(westy_billing_release_expired_qa($selfDb,$aiCovered)===0 && $box($selfDb)['state']==='qa_pending',
+    'self-recovery cannot release an expired QA hold');
+$selfDb->exec("UPDATE westy_billing_outbox SET state='ready'");
+wb_check(westy_billing_due_ids($selfDb)===[],'self-recovery cannot enter the billing dispatch queue');
 $noActionDb=wb_ai_database();
 $noActionDb->exec("UPDATE westy_workflows SET state='closed_no_action'");
 $noActionRun=$noActionDb->query('SELECT w.*,t.slug AS tenant_slug FROM westy_workflows w JOIN tenants t ON t.id=w.tenant_id')->fetch();

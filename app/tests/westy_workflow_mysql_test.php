@@ -60,7 +60,8 @@ try {
   } elseif ($j['kind']==='grant') {
     $r=westy_workflow_grant_action($db,1,1,$j['p']);
   } else {
-    $r=westy_workflow_receive($db,$in['settings'],westy_workflow_request($j['raw'],$j['clock']??null),hash('sha256',$j['raw']),$j['clock']??null);
+    $parsed=westy_workflow_request($j['raw'],$j['clock']??null,requireCloseSelfRecovered:static fn()=>westy_workflow_schema_ready($db,'close_self_recovered'));
+    $r=westy_workflow_receive($db,$in['settings'],$parsed,hash('sha256',$j['raw']),$j['clock']??null);
   }
   echo json_encode(['result'=>$r],JSON_THROW_ON_ERROR);
 } catch (WestyWorkflowConflict $e) { echo json_encode(['conflict'=>$e->getMessage()],JSON_THROW_ON_ERROR); }
@@ -174,7 +175,7 @@ function ww_takeback_mysql(PDO $server, PDO $runtime, array $login, array $setti
 }
 
 /** Exact shipped endpoints, real auth/CSRF/HMAC and DML DB login; only synthetic session files. */
-function ww_http(PDO $pdo, array $config, array $base, callable $installCloseNoAction, callable $grantCloseNoAction): void {
+function ww_http_server(array $config, callable $checks): void {
     $dir=sys_get_temp_dir().'/safeharbor-workflow-http-'.bin2hex(random_bytes(8)); $process=null;
     try {
         foreach (['lib','config','public/api/svc','sessions'] as $part) mkdir($dir.'/'.$part,0700,true);
@@ -201,6 +202,22 @@ function ww_http(PDO $pdo, array $config, array $base, callable $installCloseNoA
             if ($result===false || !preg_match('/\s(\d{3})\s/',$http_response_header[0]??'',$match)) throw new RuntimeException('HTTP request failed');
             return [(int)$match[1],$result];
         };
+        $signed=static function(array $p)use($send,$config):array {
+            $raw=json_encode($p,JSON_THROW_ON_ERROR); $ts=(string)time();
+            return $send('/api/svc/westy_workflow.php',$raw,['X-8W-Service: milepost-workflow','X-8W-Timestamp: '.$ts,'X-8W-Signature: '.hash_hmac('sha256',WESTY_WORKFLOW_CONTEXT."\n".$ts."\n".$raw,$config['westy_workflow']['hmac_secret'])]);
+        };
+        $checks($send,$signed,$session,$csrf);
+    } finally {
+        if (is_resource($process)) { proc_terminate($process); proc_close($process); }
+        if (is_dir($dir)) {
+            foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir,FilesystemIterator::SKIP_DOTS),RecursiveIteratorIterator::CHILD_FIRST) as $file) $file->isDir()?rmdir($file->getPathname()):unlink($file->getPathname());
+            rmdir($dir);
+        }
+    }
+}
+
+function ww_http(PDO $pdo, array $config, array $base, callable $installCloseNoAction, callable $grantCloseNoAction): void {
+    ww_http_server($config,static function(callable $send, callable $signed, string $session, string $csrf) use ($pdo,$config,$base,$installCloseNoAction,$grantCloseNoAction): void {
         [$grant,$resume,$status]=ww_human_case($pdo,$config['westy_workflow'],$base,7300);
         $raw=json_encode($grant,JSON_THROW_ON_ERROR); $before=ww_snapshot($pdo);
         ww_check($send('/api/westy_workflow_grant.php',$raw)[0]===302,'anonymous grant redirects to real login');
@@ -211,10 +228,6 @@ function ww_http(PDO $pdo, array $config, array $base, callable $installCloseNoA
         [$code,$result]=$send('/api/westy_workflow_grant.php',$raw,$headers);
         ww_check($code===200 && json_decode($result,true)['grant_state']==='pending','real authenticated CSRF create succeeds');
         ww_check(ww_snapshot($pdo,false)===array_diff_key($before,['westy_workflow_grants'=>true]),'HTTP grant preserves assignment/version/history');
-        $signed=static function(array $p)use($send,$config):array {
-            $raw=json_encode($p,JSON_THROW_ON_ERROR); $ts=(string)time();
-            return $send('/api/svc/westy_workflow.php',$raw,['X-8W-Service: milepost-workflow','X-8W-Timestamp: '.$ts,'X-8W-Signature: '.hash_hmac('sha256',WESTY_WORKFLOW_CONTEXT."\n".$ts."\n".$raw,$config['westy_workflow']['hmac_secret'])]);
-        };
         [$handoff,,$takebackStatus]=ww_human_case($pdo,$config['westy_workflow'],$base,30400);
         $takeback=ww_takeback($takebackStatus,$handoff['expected_version'],30410,1,time());
         $beforeTakeback=ww_snapshot($pdo);
@@ -283,14 +296,66 @@ function ww_http(PDO $pdo, array $config, array $base, callable $installCloseNoA
             ww_check($code===200,"signed device ownership must return the batch (HTTP $code)");
             return json_decode($body,true,32,JSON_THROW_ON_ERROR);
         });
-    } finally {
-        if (is_resource($process)) { proc_terminate($process); proc_close($process); }
-        if (is_dir($dir)) {
-            foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir,FilesystemIterator::SKIP_DOTS),RecursiveIteratorIterator::CHILD_FIRST) as $file) $file->isDir()?rmdir($file->getPathname()):unlink($file->getPathname());
-            rmdir($dir);
-        }
+    });
+}
+
+function ww_self_http(PDO $pdo, array $config, array $base): void {
+    ww_http_server($config,static function(callable $send, callable $signed) use($pdo,$config,$base): void {
+        [$claim,$id] = ww_self_claim($pdo,$config['westy_workflow'],$base,42000);
+        $self = ww_self_request($claim,42002,time());
+        $before = ww_snapshot($pdo);
+        $bad = ['X-8W-Service: milepost-workflow','X-8W-Timestamp: '.time(),'X-8W-Signature: '.str_repeat('0',64)];
+        ww_check($send('/api/svc/westy_workflow.php',json_encode($self),$bad)===[401,'{"ok":false,"error":"unauthorized"}'],'self-recovery HTTP rejects a bad signature');
+        ww_check($signed(array_replace($self,['job_id'=>1]))===[422,'{"ok":false,"error":"invalid_request"}'],'self-recovery HTTP invalid fields');
+        ww_check($signed(array_replace($self,['expected_version'=>2]))===[409,'{"ok":false,"error":"version_conflict"}'],'self-recovery HTTP version conflict');
+        ww_check($signed(array_replace($self,['workflow_key'=>ww_key(8123)]))===[409,'{"ok":false,"error":"binding_changed"}']
+            && ww_snapshot($pdo)===$before,'self-recovery HTTP binding conflict and no writes');
+        $expected = ['ok'=>true,'action'=>'close_self_recovered','ticket_id'=>$id,'workflow_key'=>$claim['workflow_key'],'version'=>2,
+            'state'=>'closed_self_recovered','ticket_url'=>'https://safeharbor.8westit.com/ticket.php?id='.$id,'receipt_id'=>$self['event_key'],
+            'replayed'=>false,'event_key'=>$self['event_key'],'tenant_slug'=>'8west','customer_id'=>$claim['customer_id'],'alert_key'=>$claim['alert_key']];
+        ww_check($signed($self)===[200,json_encode($expected,JSON_UNESCAPED_SLASHES)],'published self-recovery receipt has exact bytes');
+        $expected['replayed'] = true;
+        ww_check($signed($self)===[200,json_encode($expected,JSON_UNESCAPED_SLASHES)],'published self-recovery replay preserves key order on MySQL');
+        ww_check($signed(array_replace($self,['summary'=>'Changed finding.']))===[409,'{"ok":false,"error":"version_conflict"}'],'self-recovery changed-body HTTP replay');
+        ww_check($signed(array_replace($self,['event_key'=>ww_key(42003)]))===[409,'{"ok":false,"error":"not_working"}'],'self-recovery HTTP terminal refusal');
+        [$touched,$id] = ww_self_claim($pdo,$config['westy_workflow'],$base,42010);
+        $pdo->prepare("INSERT INTO messages(ticket_id,author_name,kind,body) SELECT id,'Tech','note','Investigating' FROM tickets WHERE tenant_id=? AND id=?")->execute([1,$id]);
+        ww_check($signed(ww_self_request($touched,42012,time()))===[409,'{"ok":false,"error":"ticket_touched"}'],'published receiver preserves a human note');
+    });
+}
+
+function ww_self_guards(PDO $pdo, array $settings, array $base, array $run): void {
+    foreach ([
+        ['INSERT INTO time_entries(tenant_id,ticket_id) VALUES(?,?)',[1,$run['ticket_id']],'No time for a no-action closure'],
+        ['UPDATE time_entries SET ticket_id=? WHERE tenant_id=? AND id=9900',[$run['ticket_id'],1],'No time for a no-action closure'],
+        ['INSERT INTO westy_billing_outbox(tenant_id,workflow_id,event_key) VALUES(?,?,?)',[1,$run['id'],'self-fee'],'No billing for a no-action closure'],
+        ["UPDATE westy_workflows SET job_id=92 WHERE tenant_id=? AND id=?",[1,$run['id']],'Westy no-action closure is final'],
+    ] as [$sql,$args,$reason]) {
+        try { $pdo->prepare($sql)->execute($args); throw new RuntimeException('Accepted '.$reason); }
+        catch (PDOException $e) { ww_check($e->getCode()==='45000' && str_contains($e->getMessage(),$reason),$reason); }
+    }
+    [$claim,$id] = ww_self_claim($pdo,$settings,$base,42100);
+    try {
+        $pdo->prepare("UPDATE westy_workflows SET state='closed_self_recovered',version=2,evidence_sha256=?,job_id=92,
+            alert_resolved_at=UTC_TIMESTAMP()-INTERVAL 15 MINUTE,closed_at=UTC_TIMESTAMP() WHERE tenant_id=? AND ticket_id=?")
+            ->execute([str_repeat('b',64),1,$id]);
+        throw new RuntimeException('A job qualified as self-recovery');
+    } catch (PDOException $e) {
+        ww_check((int)$e->errorInfo[1]===3819 && str_contains($e->getMessage(),'ck_westy_self_recovered_evidence'),'042 evidence check refuses a job during transition');
+    }
+    $pdo->exec("INSERT INTO tickets(tenant_id,client_id,status,external_key) VALUES(1,1,'resolved','alert:42110')");
+    $id = (int)$pdo->lastInsertId();
+    try {
+        $pdo->prepare("INSERT INTO westy_workflows(tenant_id,client_id,customer_id,ticket_id,workflow_key,alert_key,state,version,summary,
+            evidence_sha256,alert_resolved_at,closed_at,started_at,updated_at)
+            VALUES(1,1,?,?,?,'alert:42110','closed_self_recovered',1,'Alert cleared',?,UTC_TIMESTAMP()-INTERVAL 15 MINUTE,UTC_TIMESTAMP(),UTC_TIMESTAMP(),UTC_TIMESTAMP())")
+            ->execute([$claim['customer_id'],$id,ww_key(42111),str_repeat('b',64)]);
+        throw new RuntimeException('A workflow started self-recovered');
+    } catch (PDOException $e) {
+        ww_check($e->getCode()==='45000' && str_contains($e->getMessage(),'requires an existing workflow'),'042 requires a transition on an existing run');
     }
 }
+
 $server->exec("CREATE DATABASE `$database` CHARACTER SET utf8mb4");
 $runtimeName = 'westy_rt_' . bin2hex(random_bytes(5));
 $runtimeCreated = false;
@@ -523,6 +588,44 @@ try {
     } finally {
         $runtime->rollBack();
     }
+    // Exercise the real 041 runtime grants before 042 replaces either function.
+    ww_self_envelope($p,$v2status);
+    ww_self_unavailable($runtime,$settings,$p);
+    westy_workflow_schema_ready($runtime,'close_no_action');
+    $selfMigration = __DIR__.'/../db/migrations/042_westy_close_self_recovered.sql';
+    foreach (['apply','replay'] as $phase) {
+        $before042 = ww_snapshot($pdo);
+        ww_sql($pdo,$selfMigration);
+        $health = $runtime->query('SELECT westy_close_no_action_schema_health(),westy_close_self_recovered_schema_health()')->fetch(PDO::FETCH_NUM);
+        ww_check(array_map('intval',$health)===[1,1] && ww_snapshot($pdo)===$before042,"042 $phase preserves existing rows and restores both runtime grants");
+        $enum = $runtime->query("SELECT column_type FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='westy_workflow_receipts' AND column_name='action'")->fetchColumn();
+        ww_check($enum==="enum('claim','progress','escalate','resolve','resume','close_no_action')","042 $phase preserves the rollback receipt enum");
+        westy_workflow_resume_schema_ready($runtime);
+        if ($phase==='apply') {
+            ww_prior_replies($runtime,$settings,$p,$v2status);
+            $recovered = ww_self_cases($runtime,$settings,$p,$v2status);
+        } else {
+            [$legacy] = ww_self_claim($runtime,$settings,$p,42200);
+            ww_check(ww_send($runtime,$settings,ww_close_request($legacy,42202,time()))['state']==='closed_no_action','041 closure still accepted as runtime after replay');
+            [$again] = ww_self_claim($runtime,$settings,$p,42210);
+            ww_check(ww_self_send($runtime,$settings,ww_self_request($again,42212,time()))['state']==='closed_self_recovered','042 closure still accepted as runtime after replay');
+        }
+    }
+    ww_self_conflicts($pdo,$settings,$p,$v2status);
+    ww_self_guards($runtime,$settings,$p,$recovered);
+    ww_self_http($pdo,$httpConfig,$p);
+    [$duplicateClaim,$duplicateTicket] = ww_self_claim($runtime,$settings,$p,42300);
+    $duplicate = ['kind'=>'close','raw'=>json_encode(ww_self_request($duplicateClaim,42302,time()),JSON_THROW_ON_ERROR)];
+    $beforeRace = ww_snapshot($pdo);
+    $race = ww_race($pdo,$login,$settings,[$duplicate,$duplicate]);
+    $afterRace = ww_snapshot($pdo);
+    $replays = array_column(array_column($race,'result'),'replayed'); sort($replays);
+    ww_check($replays===[false,true] && count($afterRace['westy_workflow_receipts'])===count($beforeRace['westy_workflow_receipts'])+1
+        && count($afterRace['messages'])===count($beforeRace['messages'])+1 && $afterRace['westy_billing_outbox']===$beforeRace['westy_billing_outbox']
+        && (int)westy_workflow_ticket($runtime,1,$duplicateTicket)['version']===2,'two concurrent self-recovery deliveries commit exactly one receipt');
+    $pdo->exec("REVOKE EXECUTE ON FUNCTION `$database`.westy_close_self_recovered_schema_health FROM '$runtimeName'@'%'");
+    ww_self_unavailable($runtime,$settings,$p);
+    westy_workflow_schema_ready($runtime,'close_no_action');
     ww_refuses(fn()=> $pdo->exec('UPDATE westy_workflows SET tenant_id=2 WHERE id=1'),'identity cannot be moved to another tenant');
     ww_refuses(fn()=> $pdo->exec('DELETE FROM westy_workflows WHERE id=1'),'workflow history cannot be deleted');
     // Restore a disposable work state directly to exercise each database guard.

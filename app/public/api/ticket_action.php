@@ -64,7 +64,7 @@ $workflowView = [];
 if (str_starts_with((string)($t['external_key'] ?? ''), 'alert:')) {
     require_once __DIR__ . '/../../lib/westy_workflow.php';
     $run = westy_workflow_ticket(db(), tenant_id(), $id);
-    if (($run['state'] ?? null) === 'closed_no_action') {
+    if (in_array($run['state'] ?? null, WESTY_WORKFLOW_NO_CHARGE_STATES, true)) {
         $workflowView['closed_workflow_card'] = westy_workflow_card($run);
         $workflowView['time_entry_refusal'] = TimeEntryClosedNoActionException::MESSAGE;
     }
