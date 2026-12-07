@@ -122,6 +122,7 @@ $ticketId = portal_create_ticket(
 $storedEmail = $pdo->prepare('SELECT requester_email FROM portal_ticket_requesters WHERE ticket_id=? AND tenant_id=1 AND client_id=11');
 $storedEmail->execute([$ticketId]);
 portal_workflow_check('customer request keeps the trimmed requester address', $storedEmail->fetchColumn() === 'someone@example.test');
+$storedEmail->closeCursor();
 $ticket = $pdo->query("SELECT * FROM tickets WHERE id={$ticketId}")->fetch();
 portal_workflow_check('customer request creates one open portal ticket inside the exact boundary',
     is_array($ticket)
