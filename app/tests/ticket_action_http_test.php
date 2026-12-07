@@ -840,6 +840,46 @@ try {
     $check($r['status']===409 && json_decode($r['body'],true)===['ok'=>false,'error'=>$message,'code'=>'ticket_closed_no_action'],
         'self-recovery returns the same permanent time refusal');
 
+    // Seed the original receipt times. The runtime closes the handed-off ticket against the full schema, including 018.
+    $handoff = time()-3600;
+    $started = gmdate('Y-m-d H:i:s',$handoff-60);
+    $handed = gmdate('Y-m-d H:i:s',$handoff);
+    $claim = array_replace(westy_time_event(7111,'claim'),['occurred_at'=>gmdate('Y-m-d\TH:i:s\Z',$handoff-60)]);
+    $escalate = array_replace(westy_time_event(7111,'escalate'),['assignee_id'=>301,'occurred_at'=>gmdate('Y-m-d\TH:i:s\Z',$handoff)]);
+    $pdo->prepare("INSERT INTO tickets(id,tenant_id,client_id,subject,channel,status,assignee_id,external_key,auto_close_eligible,sla_due_at,created_at,updated_at)
+        VALUES(7111,3,31,'Assigned recovered alert','alert','open',301,?,0,UTC_TIMESTAMP(),?,?)")->execute([$claim['alert_key'],$started,$handed]);
+    $pdo->prepare("INSERT INTO westy_workflows(tenant_id,client_id,customer_id,ticket_id,workflow_key,alert_key,state,version,summary,started_at,updated_at)
+        VALUES(3,31,?,7111,?,?,'needs_human',2,?,?,?)")->execute([$claim['customer_id'],$claim['workflow_key'],$claim['alert_key'],$escalate['summary'],$started,$handed]);
+    $workflowId = (int)$pdo->lastInsertId();
+    foreach ([[$claim,'working',1,$started],[$escalate,'needs_human',2,$handed]] as [$event,$runState,$version,$date]) {
+        $run = ['ticket_id'=>7111,'workflow_key'=>$claim['workflow_key'],'state'=>$runState,'version'=>$version];
+        $receipt = westy_workflow_result($run,$event['action'],$event['event_key']) + array_intersect_key($event,array_flip(['event_key','tenant_slug','customer_id','alert_key']));
+        $pdo->prepare('INSERT INTO westy_workflow_receipts(tenant_id,workflow_id,event_key,request_sha256,action,version,response_json,received_at) VALUES(3,?,?,?,?,?,?,?)')
+            ->execute([$workflowId,$event['event_key'],hash('sha256',json_encode($event)),$event['action'],$version,json_encode($receipt),$date]);
+        $pdo->prepare("INSERT INTO messages(ticket_id,author_name,kind,body,created_at) VALUES(7111,'Westy workflow','system',?,?)")
+            ->execute(['Westy '.$event['action'].': '.$event['summary'],$date]);
+    }
+    $after = array_replace(westy_time_event(7111,'close_self_recovered'),['verification_method'=>'alert_self_recovery_after_handoff',
+        'expected_version'=>2,'evidence_sha256'=>str_repeat('b',64),'alert_resolved_at'=>gmdate('Y-m-d\TH:i:s\Z',$handoff)]);
+    $raw = json_encode($after,JSON_THROW_ON_ERROR);
+    $parsed = westy_workflow_request($raw,requireCloseSelfRecovered:static fn()=>westy_workflow_schema_ready($receiver,'close_self_recovered'));
+    $closed = westy_workflow_receive($receiver,['enabled'=>true,'hmac_secret'=>str_repeat('x',32)],$parsed,hash('sha256',$raw));
+    $check($closed['state']==='closed_self_recovered' && $closed['version']===3 && $closed['ticket_id']===7111 && $mail(7111)===[],
+        'the full-schema receiver closes the handed-off ticket without queuing customer mail');
+    [$status,$result] = $act(301,['id'=>7111,'field'=>'priority','value'=>'high']);
+    $check($status===200 && ($result['time_entry_refusal']??null)===$message
+        && str_contains($result['closed_workflow_card']??'','Alert recovered by itself'),'a stale tab receives the same closed card after handoff');
+    $x = $page(301,7111);
+    $check($text($x,'//*[@id="westy-workflow-title"]')==='Alert recovered by itself'
+        && str_contains($text($x,'//*[@data-workflow-state="closed_self_recovered"]'),'Self-recovery evidence')
+        && $text($x,'//*[@id="ticket-assignee-value"]//*[contains(@class,"assignee-name")]')==='Race Tech'
+        && $x->query('//*[@id="timer-btn"]')->length===0 && str_contains($text($x,'//*[@id="reply-form"]'),$message),
+        'the closed ticket page shows self-recovery evidence, the assigned technician and the permanent time restriction');
+    $in = ['source'=>'timer','entry_key'=>'closed-api-timer-7111','ticket_id'=>7111]+$facts;
+    $r = $http('POST','/api/timer.php',301,json_encode($in),['Content-Type: application/json','X-CSRF: '.$sessions[301]['csrf']]);
+    $check($r['status']===409 && json_decode($r['body'],true)===['ok'=>false,'error'=>$message,'code'=>'ticket_closed_no_action'],
+        'after-handoff closure returns the same permanent timer refusal');
+
     echo "PASS: $checks ticket action checks\n";
 } catch (Throwable $error) {
     fwrite(STDERR, $error->getMessage() . "\n" . (is_file($runtime . '/http.log') ? substr((string)file_get_contents($runtime . '/http.log'), -6000) : ''));

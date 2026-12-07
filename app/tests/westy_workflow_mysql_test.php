@@ -42,7 +42,7 @@ function ww_wait_for_race_locks(PDO $server, array $ids, ?string $table = null):
     ww_check($count===count($ids),'every race connection demonstrably waits at InnoDB lock'.($table === null ? '' : ' on '.$table));
 }
 /** Real independent connections wait at the common lock; infrastructure errors cannot pass a race. */
-function ww_race(PDO $server, array $login, array $settings, array $jobs, ?int $humanTicket = null, ?int $holdAssignee = null): array {
+function ww_race(PDO $server, array $login, array $settings, array $jobs, ?int $humanTicket = null, ?int $holdAssignee = null, ?int $holdGrant = null): array {
     $code = <<<'PHP'
 require $argv[1];
 $in=json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);
@@ -58,7 +58,8 @@ try {
     $db->prepare("INSERT INTO messages(ticket_id,author_name,kind,body,created_at) VALUES(?,'Technician','note',?,UTC_TIMESTAMP())")->execute([$ticket['id'],$j['body']]);
     $r=['message_id'=>(int)$db->lastInsertId()];
     // Pause before commit when the note goes first. Its real AFTER INSERT trigger already owns the run lock.
-    westy_workflow_row($db,'SELECT id FROM users WHERE tenant_id=? AND id=? FOR UPDATE',[1,$j['assignee_id']]);
+    if (isset($j['hold_grant'])) westy_workflow_row($db,'SELECT id FROM westy_workflow_grants WHERE tenant_id=? AND id=? FOR UPDATE',[1,$j['hold_grant']]);
+    else westy_workflow_row($db,'SELECT id FROM users WHERE tenant_id=? AND id=? FOR UPDATE',[1,$j['assignee_id']]);
     $db->commit();
   } elseif ($j['kind']==='grant') {
     $r=westy_workflow_grant_action($db,1,1,$j['p']);
@@ -71,7 +72,8 @@ try {
 PHP;
     $children=[]; $server->beginTransaction();
     try {
-        if ($holdAssignee !== null) westy_workflow_row($server,'SELECT id FROM users WHERE tenant_id=? AND id=? FOR UPDATE',[1,$holdAssignee]);
+        if ($holdGrant !== null) westy_workflow_row($server,'SELECT id FROM westy_workflow_grants WHERE tenant_id=? AND id=? FOR UPDATE',[1,$holdGrant]);
+        elseif ($holdAssignee !== null) westy_workflow_row($server,'SELECT id FROM users WHERE tenant_id=? AND id=? FOR UPDATE',[1,$holdAssignee]);
         elseif ($humanTicket !== null) $server->prepare("UPDATE tickets SET priority='urgent' WHERE tenant_id=1 AND id=?")->execute([$humanTicket]);
         else $server->query('SELECT id FROM tenants WHERE id=1 FOR UPDATE')->fetchColumn();
         foreach ($jobs as $job) {
@@ -82,7 +84,10 @@ PHP;
             $id=(int)trim((string)fgets($pipes[1]));
             $children[]=[$process,$pipes,$id];
             if ($id<1) throw new RuntimeException('race connection missing');
-            if ($holdAssignee !== null) {
+            if ($holdGrant !== null) {
+                // Both writers lock the ticket. Hold the winner on consumed grant history until the other needs that ticket.
+                ww_wait_for_race_locks($server,[$id],count($children)===1 ? 'westy_workflow_grants' : 'tickets');
+            } elseif ($holdAssignee !== null) {
                 // Start the second writer only once the first owns the run. Release it only once the second needs that run.
                 ww_wait_for_race_locks($server,[$id],count($children)===1 ? 'users' : 'westy_workflows');
             }
@@ -325,6 +330,92 @@ function ww_self_http(PDO $pdo, array $config, array $base): void {
         $pdo->prepare("INSERT INTO messages(ticket_id,author_name,kind,body) SELECT id,'Tech','note','Investigating' FROM tickets WHERE tenant_id=? AND id=?")->execute([1,$id]);
         ww_check($signed(ww_self_request($touched,42012,time()))===[409,'{"ok":false,"error":"ticket_touched"}'],'published receiver preserves a human note');
     });
+}
+
+function ww_after_http(PDO $pdo, array $config, array $base, array $v2status): void {
+    ww_http_server($config,static function(callable $send, callable $signed) use ($pdo,$base,$v2status): void {
+        $now = time();
+        $handoff = $now-3600;
+        [$id,$escalate] = ww_past_handoff($pdo,$base,$v2status,66300,$handoff);
+        $close = ww_after_request($escalate,66304,$now);
+        $before = ww_snapshot($pdo);
+        ww_check($signed(array_replace($close,['verification_method'=>'unknown']))===[422,'{"ok":false,"error":"invalid_request"}'],
+            'signed after-handoff request with unknown method returns the exact validation refusal');
+        ww_check($signed(array_replace($close,['alert_resolved_at'=>gmdate('Y-m-d\TH:i:s\Z',$handoff-1)]))===[409,'{"ok":false,"error":"recovered_before_handoff"}']
+            && ww_snapshot($pdo)===$before,'signed early recovery returns the exact 409 and preserves the handoff');
+        $expected = ['ok'=>true,'action'=>'close_self_recovered','ticket_id'=>$id,'workflow_key'=>$close['workflow_key'],'version'=>3,
+            'state'=>'closed_self_recovered','ticket_url'=>'https://safeharbor.8westit.com/ticket.php?id='.$id,'receipt_id'=>$close['event_key'],
+            'replayed'=>false,'event_key'=>$close['event_key'],'tenant_slug'=>'8west','customer_id'=>$close['customer_id'],'alert_key'=>$close['alert_key']];
+        ww_check($signed($close)===[200,json_encode($expected,JSON_UNESCAPED_SLASHES)],'signed after-handoff endpoint commits the exact 200 receipt');
+        $before = ww_snapshot($pdo);
+        $pdo->exec('ALTER TABLE westy_workflow_grants DROP INDEX uq_westy_grant_continuation');
+        try {
+            ww_check($signed($close)===[503,'{"ok":false,"error":"workflow unavailable"}'],'after-handoff requires the v2 schema even before looking up a replay');
+            $workingMethod = array_replace($close,['event_key'=>ww_key(66305),'verification_method'=>'alert_self_recovery']);
+            ww_check($signed($workingMethod)===[409,'{"ok":false,"error":"not_working"}'] && ww_snapshot($pdo)===$before,
+                'the working method still checks its own entry state with partial v2 schema');
+        } finally {
+            $pdo->exec('ALTER TABLE westy_workflow_grants ADD UNIQUE KEY uq_westy_grant_continuation(tenant_id,continuation_key)');
+        }
+    });
+}
+
+function ww_after_mysql_guards(PDO $runtime, array $run): void {
+    foreach ([
+        ['INSERT INTO time_entries(tenant_id,ticket_id) VALUES(?,?)',[1,$run['ticket_id']],'No time for a no-action closure'],
+        ['INSERT INTO westy_billing_outbox(tenant_id,workflow_id,event_key) VALUES(?,?,?)',[1,$run['id'],'after-handoff-fee'],'No billing for a no-action closure'],
+    ] as [$sql,$args,$reason]) {
+        try { $runtime->prepare($sql)->execute($args); throw new RuntimeException('Accepted '.$reason); }
+        catch (PDOException $e) { ww_check($e->getCode()==='45000' && str_contains($e->getMessage(),$reason),'after handoff: '.$reason); }
+    }
+    $id = (int)$run['ticket_id'];
+    $runtime->prepare("INSERT INTO messages(ticket_id,author_name,kind,body,created_at) VALUES(?,'Technician','note','Reviewed',UTC_TIMESTAMP())")->execute([$id]);
+    ww_check(westy_workflow_ticket($runtime,1,$id)===$run && ww_last_message($runtime,1,$id)['body']==='Reviewed','staff note commits and preserves after-handoff final state and version');
+    $runtime->prepare("UPDATE tickets SET status='open',resolved_at=NULL WHERE tenant_id=? AND id=?")->execute([1,$id]);
+    $ticket = westy_workflow_row($runtime,'SELECT status,assignee_id FROM tickets WHERE tenant_id=? AND id=?',[1,$id]);
+    ww_check($ticket['status']==='open' && (int)$ticket['assignee_id']===1 && westy_workflow_ticket($runtime,1,$id)===$run,
+        'staff reopen commits and preserves after-handoff final state and version');
+}
+
+function ww_after_note_races(PDO $admin, PDO $runtime, array $login, array $settings, array $base, array $v2status): void {
+    // The reduced fixture lacks the message FK's ticket share lock and 018's subsequent ticket update.
+    try {
+        $admin->exec("CREATE TRIGGER ww_note_ticket_share BEFORE INSERT ON messages FOR EACH ROW
+            BEGIN DECLARE locked_ticket INT UNSIGNED; SELECT id INTO locked_ticket FROM tickets WHERE id=NEW.ticket_id FOR SHARE; END");
+        $admin->exec("CREATE TRIGGER ww_note_ticket_update AFTER INSERT ON messages FOR EACH ROW PRECEDES trg_westy_message_insert_takeover
+            UPDATE tickets SET auto_close_eligible=0 WHERE id=NEW.ticket_id AND auto_close_eligible=1");
+        foreach (['note first','close first'] as $i=>$order) {
+            [$id,$close,$grantKey] = ww_after_second_handoff($runtime,$login,$settings,$base,$v2status,66400+20*$i,false);
+            $grant = westy_workflow_row($runtime,'SELECT id FROM westy_workflow_grants WHERE tenant_id=? AND ticket_id=? AND grant_key=?
+                AND consumed_at IS NOT NULL AND pending_workflow_id IS NULL',[1,$id,$grantKey]);
+            ww_check($grant!==null,'race holds a consumed earlier grant on the same ticket');
+            $hold = (int)$grant['id'];
+            $job = ['kind'=>'close','raw'=>json_encode($close,JSON_THROW_ON_ERROR)];
+            $note = ['kind'=>'note','hold_grant'=>$hold,'ticket_id'=>$id,'body'=>'Concurrent technician note: '.$order];
+            if ($order==='note first') {
+                [$written,$reply] = ww_race($admin,$login,$settings,[$note,$job],holdGrant:$hold);
+                ww_check($reply===['conflict'=>'ticket_touched'],'a close waiting on the note returns ticket_touched');
+            } else {
+                [$reply,$written] = ww_race($admin,$login,$settings,[$job,$note],holdGrant:$hold);
+                ww_check(($reply['result']['ok']??false) && $reply['result']['receipt_id']===$close['event_key']
+                    && $reply['result']['state']==='closed_self_recovered' && $reply['result']['version']===5 && !$reply['result']['replayed'],
+                    'a close holding the ticket commits before the note');
+            }
+            $saved = westy_workflow_row($runtime,'SELECT m.kind,m.body FROM messages m JOIN tickets t ON t.id=m.ticket_id
+                WHERE t.tenant_id=? AND t.id=? AND m.id=?',[1,$id,$written['result']['message_id']]);
+            $run = westy_workflow_ticket($runtime,1,$id);
+            $ticket = westy_workflow_row($runtime,'SELECT status,assignee_id FROM tickets WHERE tenant_id=? AND id=?',[1,$id]);
+            $receipts = $runtime->prepare("SELECT event_key FROM westy_workflow_receipts WHERE tenant_id=? AND workflow_id=? AND action='close_no_action'");
+            $receipts->execute([1,$run['id']]);
+            $won = $order==='close first';
+            ww_check($saved===['kind'=>'note','body'=>$note['body']] && $receipts->fetchAll(PDO::FETCH_COLUMN)===($won ? [$close['event_key']] : [])
+                && $run['state']===($won ? 'closed_self_recovered' : 'human_owned') && (int)$run['version']===5
+                && $ticket['status']===($won ? 'resolved' : 'open') && (int)$ticket['assignee_id']===1,'note saved with exactly the legal outcome: '.$order);
+        }
+    } finally {
+        $admin->exec('DROP TRIGGER IF EXISTS ww_note_ticket_update');
+        $admin->exec('DROP TRIGGER IF EXISTS ww_note_ticket_share');
+    }
 }
 
 function ww_self_guards(PDO $pdo, array $settings, array $base, array $run): void {
@@ -715,6 +806,15 @@ try {
     ww_self_conflicts($pdo,$settings,$p,$v2status);
     ww_self_guards($runtime,$settings,$p,$recovered);
     ww_self_http($pdo,$httpConfig,$p);
+    ww_after_envelope($p);
+    $afterHandoff = ww_after_cases($runtime,$settings,$p,$v2status);
+    ww_after_touches($runtime,$settings,$p,$v2status);
+    ww_after_states($runtime,$settings,$p,$v2status);
+    ww_after_bindings($runtime,$settings,$p);
+    ww_after_second_handoff($runtime,$login,$settings,$p,$v2status,66200,true);
+    ww_after_mysql_guards($runtime,$afterHandoff);
+    ww_after_http($pdo,$httpConfig,$p,$v2status);
+    ww_after_note_races($pdo,$runtime,$login,$settings,$p,$v2status);
     [$duplicateClaim,$duplicateTicket] = ww_self_claim($runtime,$settings,$p,42300);
     $duplicate = ['kind'=>'close','raw'=>json_encode(ww_self_request($duplicateClaim,42302,time()),JSON_THROW_ON_ERROR)];
     $beforeRace = ww_snapshot($pdo);

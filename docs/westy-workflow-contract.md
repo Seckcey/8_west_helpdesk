@@ -57,7 +57,7 @@ signature only. Never reuse an event key for changed facts.
 | `escalate` | Current version | Stop automation, reopen for triage and optionally assign an exact active Safeharbor technician in the same tenant. |
 | `resolve` | Current version | Close only a still-owned ticket after independent job and alert-recovery evidence passes. |
 | `close_no_action` | Current version | Close a still-owned ticket after a reviewed read-only job finds that the alert is normal for this computer. The Milepost alert can remain open. Requires migration 041. |
-| `close_self_recovered` | Current version | Close an untouched ticket when the original alert cleared before Westy ran a repair. Requires migration 042. |
+| `close_self_recovered` | Current working version or the version on the latest `escalate` receipt | Close an untouched ticket when the original alert cleared before Westy ran a repair. The verification method selects the entry state. Both methods use migration 042. |
 | `status` | Ignored | Return the current state without changing versions or writing a receipt. |
 
 Every operation includes the stable workflow UUID, customer UUID, provider
@@ -78,14 +78,17 @@ inclusive. Both `alert_resolved_at` and `assignee_id` are present and null.
 
 For `close_self_recovered`, send the same 16 v1 fields, with a positive integer
 `expected_version`, a nonblank UTF-8 `summary` of up to 2,000 characters,
-`verification_method=alert_self_recovery` and a 64-character lowercase hexadecimal
-`evidence_sha256`. Send `job_id`, `job_completed_at` and `assignee_id` as JSON null.
+and a 64-character lowercase hexadecimal `evidence_sha256`. Set `verification_method`
+to `alert_self_recovery` for a `working` run or `alert_self_recovery_after_handoff`
+for a `needs_human` run. For the latter, `expected_version` is the version
+returned by the escalation. Send `job_id`, `job_completed_at` and `assignee_id` as JSON null.
 The original alert's `alert_resolved_at` must be between 900 and 86,400 seconds
 before `occurred_at`, inclusive. Both timestamps are exact UTC seconds.
 
 All three closure actions lock and check the same tenant, customer, original alert,
-workflow and version. The workflow must be `working` and its ticket must be
-unassigned, unmerged and `in_progress`. A successful read-only closure
+workflow and version. Repair resolution, read-only closure and working-state
+self-recovery require a `working` workflow and an unassigned, unmerged
+`in_progress` ticket. A successful read-only closure
 increments the version once, stores the job and digest, sets the workflow's
 `closed_at` and ticket's `resolved_at` to the same UTC second, sets ticket status
 to `resolved` and clears `auto_close_eligible`. The transaction appends one
@@ -99,17 +102,46 @@ This closure creates no QA requirement, billing outbox row or draft invoice line
 The billing worker excludes it from approved-time handoffs, included services,
 AI fees and QA timeout release. Reports count it as a ticket closed by Westy.
 
-Self-recovery also requires an operational customer, an unresolved ticket and
+Working-state self-recovery also requires an operational customer, an unresolved ticket and
 the original claim receipt. Since Safeharbor received that claim, a staff or
 customer message, a note, a human change of assignee or status, or a ticket
 merged into this one prevents closure. Any existing time entry prevents it.
 Westy's own escalation, system messages and a completed return to Westy preserve eligibility.
-On acceptance, Safeharbor resolves the ticket, clears `auto_close_eligible`,
-records the alert time and digest, and appends `Westy close_self_recovered: <summary>`
-as a system message. The workflow advances one version to `closed_self_recovered`.
+
+For `alert_self_recovery_after_handoff`, Safeharbor checks the following conditions
+in order under the tenant, binding, ticket and workflow locks. The handoff time
+is Safeharbor's receipt time for this version. This method requires no migration
+beyond 042. It also checks the existing v2 grant schema before processing a new
+event or replay. An unavailable grant schema returns HTTP 503.
+
+| Order | Required condition | HTTP 409 error |
+|---|---|---|
+| 1 | An active binding for an operational customer matches the tenant-scoped workflow, original alert, ticket and client. | `binding_changed` |
+| 2 | The run's state differs from `human_owned`. | `ticket_touched` |
+| 3 | The run is `needs_human` with an `escalate` receipt at its current version. Its `closed_at`, `evidence_sha256` and `job_id` are null. It has no closure receipt or billing outbox row. | `not_needs_human` |
+| 4 | The ticket is open, unresolved and unmerged. Since the handoff there has been no staff or customer activity, including notes, ticket edits or a ticket merged into this one. There is no time entry, cancelled grant for this version or pending assignee grant. Grant history is locked for this check. | `ticket_touched` |
+| 5 | There is no pending system grant. An earlier consumed grant permits a new handoff to qualify. | `version_conflict` |
+| 6 | The run version equals `expected_version`. | `version_conflict` |
+| 7 | `alert_resolved_at` is at or after the handoff receipt's `received_at`, including the same UTC second. | `recovered_before_handoff` |
+
+The handed-off ticket may have an assignee or be unassigned. The recovery
+window above applies without an additional takeback waiting period or attempt limit.
+A hardware outcome alone supplies no `escalate` receipt at that version.
+
+The minute housekeeping job resurfaces waiting tickets. An untouched handoff is
+already open. Graph, IMAP and scoped support-mail intake reopen waiting or
+resolved tickets on a customer reply. The incoming customer message itself
+transfers ownership, including a reply received by the Westy mailbox poller.
+Safeharbor sets the SLA due date at ticket creation. Source-alert recovery
+requires `auto_close_eligible=1`, which Westy's claim clears.
+
+Both self-recovery methods resolve the ticket, preserve its assignee, clear `auto_close_eligible`,
+record the alert time and digest, and append `Westy close_self_recovered: <summary>`
+as one system message. The workflow advances one version to `closed_self_recovered`.
 The closed ticket and workflow share a UTC closure time. Staff see **Alert
 recovered by itself** and can open **Self-recovery evidence** to see the recovery time.
 This outcome counts as closed by Westy and carries no repair charge, time entry or QA review.
+The close creates no billing outbox row, customer mail or other outbound call.
 Later staff notes or reopening preserve the workflow's final state and version.
 
 **The signed controller is the evidence authority.** Milepost must construct
@@ -148,6 +180,12 @@ For `close_self_recovered`, the accepted v1 receipt has the same field order, wi
 {"ok":true,"action":"close_self_recovered","ticket_id":4821,"workflow_key":"0000a033-aaaa-4aaa-8aaa-aaaaaaaaaaaa","version":2,"state":"closed_self_recovered","ticket_url":"https://safeharbor.8westit.com/ticket.php?id=4821","receipt_id":"0000a034-aaaa-4aaa-8aaa-aaaaaaaaaaaa","replayed":false,"event_key":"0000a034-aaaa-4aaa-8aaa-aaaaaaaaaaaa","tenant_slug":"8west","customer_id":"00000064-aaaa-4aaa-8aaa-aaaaaaaaaaaa","alert_key":"alert:41010"}
 ```
 
+For the assigned after-handoff fixture, a version 2 escalation produces this HTTP 200 body.
+
+```json
+{"ok":true,"action":"close_self_recovered","ticket_id":50001,"workflow_key":"00010001-aaaa-4aaa-8aaa-aaaaaaaaaaaa","version":3,"state":"closed_self_recovered","ticket_url":"https://safeharbor.8westit.com/ticket.php?id=50001","receipt_id":"00010004-aaaa-4aaa-8aaa-aaaaaaaaaaaa","replayed":false,"event_key":"00010004-aaaa-4aaa-8aaa-aaaaaaaaaaaa","tenant_slug":"8west","customer_id":"00000064-aaaa-4aaa-8aaa-aaaaaaaaaaaa","alert_key":"alert:65538"}
+```
+
 An exact replay returns the stored facts with `replayed=true`. A new v1 or v2
 `status` reports `closed_self_recovered`. The v2 reply has `pending_grant=null`.
 The immutable receipt uses the existing `close_no_action` database action so
@@ -156,15 +194,24 @@ earlier receivers can recognize a final closure. Its response JSON records the w
 | HTTP | `error` | When |
 |---|---|---|
 | 422 | `invalid_action` | The receiver predates the extension or cannot use the 042 health function. This takes precedence over malformed closure fields. |
-| 422 | `invalid_request` | A self-recovery field, the exact member set or the recovery window is invalid. |
+| 422 | `invalid_request` | A self-recovery field, method, exact member set or recovery window is invalid. A receiver with 042 that predates the after-handoff method gives this answer for that method. |
 | 409 | `binding_changed` | The active customer binding, tenant-scoped workflow, alert or ticket no longer matches, or the customer is no longer operational. |
 | 409 | `ticket_touched` | A person took ownership, the ticket is no longer eligible, or the untouched interval cannot be established. |
-| 409 | `not_working` | The workflow has handed off or already closed. A human-owned workflow returns `ticket_touched`. |
-| 409 | `version_conflict` | The working version differs or an existing receipt has the same event key with different request bytes. |
+| 409 | `not_working` | The working-state method was sent for a handed-off or closed run. Human ownership takes precedence. |
+| 409 | `not_needs_human` | The after-handoff method lacks a qualifying current escalation, including on a working or closed run. |
+| 409 | `version_conflict` | The version differs, the after-handoff run has a pending system grant, or the same receipted event key has different bytes, even if only the method changed. |
+| 409 | `recovered_before_handoff` | The original alert recovered before Safeharbor received the current handoff. |
 
 These refusals have exactly two keys, `{"ok":false,"error":"<code>"}`.
-On `version_conflict` Milepost reads status and decides again. Other definite
-4xx refusals use the existing handoff. On a 5xx or timeout, retry the same event and body.
+On `version_conflict` Milepost reads status and decides again. For the working
+method, other definite 4xx refusals use the existing handoff. A 5xx or timeout
+calls for a retry of the same event and body.
+
+For the after-handoff method, Milepost sends at most three distinct events per
+handoff when reconciling a version conflict. HTTP 422 means unsupported and
+starts a six-hour hold. Other definite 4xx refusals end the attempt for that
+handoff. On a 5xx or timeout Milepost retries the same event and body up to
+five times. A refusal leaves the ticket as it was.
 
 <a id="prepared-v2-assignee-handback"></a>
 
@@ -315,7 +362,7 @@ to the original assignee flow.
 | `ticket_touched` | Human ownership, a changed ticket, non-system work since handoff, a ticket merged into this one since handoff, a cancellation at this version, or a pending assignee grant. A human touch takes precedence over a stale expected version. |
 | `too_soon` | The applicable six-hour or 24-hour window is still open. |
 | `limit_reached` | The workflow already has two system grants. |
-| `not_needs_human` | The run lacks a qualifying handoff or active staff assignee, or carries closure evidence. A hardware outcome alone supplies no escalation receipt. |
+| `not_needs_human` | Takeback requires a qualifying handoff, an active staff assignee and a run free of closure evidence. A hardware outcome alone supplies no escalation receipt. A takeback after an accepted self-recovery close returns this code. |
 | `version_conflict` | The same grant key has different request bytes, another workflow or an assignee issuer. A receipted event key, stale version, mismatched attempt, or competing pending system grant also conflicts. |
 | `binding_changed` | The tenant, customer, client, ticket and alert no longer identify the same operational binding and workflow. |
 

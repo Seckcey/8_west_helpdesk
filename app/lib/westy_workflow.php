@@ -10,6 +10,7 @@ const WESTY_WORKFLOW_UUID = '/\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a
 const WESTY_WORKFLOW_FIELDS = ['schema_version','event_key','workflow_key','tenant_slug','customer_id','alert_key','action','expected_version','summary','occurred_at','evidence_sha256','verification_method','job_id','job_completed_at','alert_resolved_at','assignee_id'];
 const WESTY_WORKFLOW_V2_FIELDS = ['schema_version','action','event_key','workflow_key','tenant_slug','customer_id','alert_key','expected_version','grant_key','continuation_key','summary','occurred_at'];
 const WESTY_WORKFLOW_NO_CHARGE_STATES = ['closed_no_action','closed_self_recovered'];
+const WESTY_WORKFLOW_SELF_RECOVERY_METHODS = ['alert_self_recovery','alert_self_recovery_after_handoff'];
 final class WestyWorkflowConflict extends RuntimeException {}
 
 function westy_workflow_settings(array $config): array
@@ -158,7 +159,7 @@ function westy_workflow_self_recovered_request(array $p, string $body, int $now,
         || (strlen($alert[1]) === 20 && strcmp($alert[1],'18446744073709551615') > 0)) throw new InvalidArgumentException('invalid_request');
     if (!is_string($p['summary']) || !mb_check_encoding($p['summary'],'UTF-8') || mb_strlen($p['summary'],'UTF-8') > 2000
         || trim($p['summary']) === '' || preg_match('/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/',$p['summary'])
-        || $p['verification_method'] !== 'alert_self_recovery' || $p['job_id'] !== null || $p['job_completed_at'] !== null || $p['assignee_id'] !== null
+        || !in_array($p['verification_method'], WESTY_WORKFLOW_SELF_RECOVERY_METHODS, true) || $p['job_id'] !== null || $p['job_completed_at'] !== null || $p['assignee_id'] !== null
         || !is_string($p['evidence_sha256']) || preg_match('/\A[0-9a-f]{64}\z/D',$p['evidence_sha256']) !== 1
         || !westy_workflow_date($p['occurred_at']) || !westy_workflow_date($p['alert_resolved_at'])) throw new InvalidArgumentException('invalid_request');
     $occurred = strtotime($p['occurred_at']);
@@ -228,18 +229,23 @@ function westy_workflow_close_self_recovered(PDO $pdo, int $tenantId, array $bin
     // Receive already holds tenant, binding, ticket and run locks and checked their identities.
     if (!$ticket || !$run || (int)$run['client_id'] !== (int)$binding['client_id']) throw new WestyWorkflowConflict('binding_changed');
     if ($run['state'] === 'human_owned') throw new WestyWorkflowConflict('ticket_touched');
-    if ($run['state'] !== 'working') throw new WestyWorkflowConflict('not_working');
-    if ($ticket['status'] !== 'in_progress' || $ticket['assignee_id'] !== null || $ticket['merged_into_id'] !== null
-        || $ticket['resolved_at'] !== null) throw new WestyWorkflowConflict('ticket_touched');
-
     $ticketId = (int)$ticket['id'];
-    $claim = westy_workflow_row($pdo,"SELECT received_at FROM westy_workflow_receipts WHERE tenant_id=? AND workflow_id=? AND action='claim'",
-        [$tenantId,$run['id']]);
-    if (!$claim || westy_workflow_human_activity_since($pdo,$tenantId,$ticketId,$claim['received_at'])
-        || westy_workflow_row($pdo,'SELECT id FROM time_entries WHERE tenant_id=? AND ticket_id=? LIMIT 1',[$tenantId,$ticketId])) {
-        throw new WestyWorkflowConflict('ticket_touched');
+    $afterHandoff = ($p['verification_method'] ?? null) === 'alert_self_recovery_after_handoff';
+    if ($afterHandoff) {
+        westy_workflow_recovered_after_handoff_guard($pdo,$tenantId,$ticket,$run,$p);
+    } else {
+        if ($run['state'] !== 'working') throw new WestyWorkflowConflict('not_working');
+        if ($ticket['status'] !== 'in_progress' || $ticket['assignee_id'] !== null || $ticket['merged_into_id'] !== null
+            || $ticket['resolved_at'] !== null) throw new WestyWorkflowConflict('ticket_touched');
+
+        $claim = westy_workflow_row($pdo,"SELECT received_at FROM westy_workflow_receipts WHERE tenant_id=? AND workflow_id=? AND action='claim'",
+            [$tenantId,$run['id']]);
+        if (!$claim || westy_workflow_human_activity_since($pdo,$tenantId,$ticketId,$claim['received_at'])
+            || westy_workflow_row($pdo,'SELECT id FROM time_entries WHERE tenant_id=? AND ticket_id=? LIMIT 1',[$tenantId,$ticketId])) {
+            throw new WestyWorkflowConflict('ticket_touched');
+        }
+        if ((int)$run['version'] !== $p['expected_version']) throw new WestyWorkflowConflict('version_conflict');
     }
-    if ((int)$run['version'] !== $p['expected_version']) throw new WestyWorkflowConflict('version_conflict');
 
     $summary = $p['summary'];
     $pdo->prepare("UPDATE tickets SET status='resolved',resolved_at=?,auto_close_eligible=0 WHERE tenant_id=? AND id=?")
@@ -280,6 +286,10 @@ function westy_workflow_receive(PDO $pdo, array $settings, array $p, string $req
         throw new InvalidArgumentException('invalid_request');
     }
     if (($p['schema_version'] ?? null) === 2) {
+        require_once __DIR__ . '/westy_workflow_grants.php';
+        westy_workflow_resume_schema_ready($pdo);
+    }
+    if ($self && ($p['verification_method'] ?? null) === 'alert_self_recovery_after_handoff') {
         require_once __DIR__ . '/westy_workflow_grants.php';
         westy_workflow_resume_schema_ready($pdo);
     }
