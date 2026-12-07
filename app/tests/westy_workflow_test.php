@@ -482,15 +482,15 @@ function ww_takeback_state_cases(PDO $pdo, array $settings, array $base, array $
 }
 
 /** Seed an already handed-off case with historical UTC times, without rewriting an immutable receipt. */
-function ww_past_handoff(PDO $pdo, array $base, array $status, int $seed, int $at): array {
+function ww_past_handoff(PDO $pdo, array $base, array $status, int $seed, int $at, ?int $assignee = 1, ?int $ticketId = null): array {
     $started=gmdate('Y-m-d H:i:s',$at-60); $handed=gmdate('Y-m-d H:i:s',$at);
     $claim=array_replace($base,['workflow_key'=>ww_key($seed+1),'alert_key'=>'alert:'.($seed+2),'event_key'=>ww_key($seed),
         'occurred_at'=>gmdate('Y-m-d\TH:i:s\Z',$at-60)]);
-    $escalate=array_replace($claim,['event_key'=>ww_key($seed+3),'action'=>'escalate','expected_version'=>1,'assignee_id'=>1,
+    $escalate=array_replace($claim,['event_key'=>ww_key($seed+3),'action'=>'escalate','expected_version'=>1,'assignee_id'=>$assignee,
         'occurred_at'=>gmdate('Y-m-d\TH:i:s\Z',$at)]);
-    $pdo->prepare("INSERT INTO tickets(tenant_id,client_id,status,assignee_id,subject,priority,channel,external_key,auto_close_eligible,created_at,updated_at)
-        VALUES(1,1,'open',1,'Historical handoff','normal','alert',?,0,?,?)")->execute([$claim['alert_key'],$started,$handed]);
-    $ticketId=(int)$pdo->lastInsertId();
+    $pdo->prepare("INSERT INTO tickets(id,tenant_id,client_id,status,assignee_id,subject,priority,channel,external_key,auto_close_eligible,created_at,updated_at)
+        VALUES(?,1,1,'open',?,'Historical handoff','normal','alert',?,0,?,?)")->execute([$ticketId,$assignee,$claim['alert_key'],$started,$handed]);
+    $ticketId ??= (int)$pdo->lastInsertId();
     $pdo->prepare("INSERT INTO westy_workflows(tenant_id,client_id,customer_id,ticket_id,workflow_key,alert_key,state,version,summary,started_at,updated_at)
         VALUES(1,1,?,?,?,?,'needs_human',2,?,?,?)")->execute([$claim['customer_id'],$ticketId,$claim['workflow_key'],$claim['alert_key'],$claim['summary'],$started,$handed]);
     $workflowId=(int)$pdo->lastInsertId();
@@ -499,8 +499,8 @@ function ww_past_handoff(PDO $pdo, array $base, array $status, int $seed, int $a
         $reply=westy_workflow_result($run,$event['action'],$event['event_key'])+array_intersect_key($event,array_flip(['event_key','tenant_slug','customer_id','alert_key']));
         $pdo->prepare('INSERT INTO westy_workflow_receipts(tenant_id,workflow_id,event_key,request_sha256,action,version,response_json,received_at) VALUES(1,?,?,?,?,?,?,?)')
             ->execute([$workflowId,$event['event_key'],hash('sha256',json_encode($event,JSON_THROW_ON_ERROR)),$event['action'],$version,json_encode($reply,JSON_THROW_ON_ERROR),$date]);
-        $pdo->prepare("INSERT INTO messages(ticket_id,author_name,kind,body,created_at) SELECT id,'Westy workflow','system',?,? FROM tickets WHERE tenant_id=? AND id=?")
-            ->execute(['Westy '.$event['action'].': '.$event['summary'],$date,1,$ticketId]);
+        $pdo->prepare("INSERT INTO messages(ticket_id,author_name,kind,body,created_at) VALUES(?,'Westy workflow','system',?,?)")
+            ->execute([$ticketId,'Westy '.$event['action'].': '.$event['summary'],$date]);
     }
     return [$ticketId,$escalate,array_replace($status,['workflow_key'=>$claim['workflow_key'],'alert_key'=>$claim['alert_key']])];
 }
@@ -606,12 +606,17 @@ ww_takeback_windows($pdo,$settings,$p,$v2status);
 ww_takeback_binding_cases($pdo,$settings,$p);
 if (!$mysql) ww_takeback_tenants($pdo,$settings,$p,20900);
 
-/** Freeze the PHP wall clock only for the three replies that put it on the wire. */
+/** Keep the original byte fixtures on their fixed UTC clock. */
 function ww_dated_replies(PDO $pdo, ?array $login, array $settings, array $resume, array $grant, int $at): array {
+    return ww_dated_events($pdo,$login,$settings,['resume'=>[$at,$resume],'grant create'=>[$at,$grant],
+        'grant cancel'=>[$at+60,array_replace($grant,['action'=>'cancel'])]]);
+}
+
+/** Exercise real receivers at historical receipt times without updating immutable rows. */
+function ww_dated_events(PDO $pdo, ?array $login, array $settings, array $events): array {
     $code = <<<'PHP'
 require $argv[1];
 $in = json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);
-$fixtureTime = $in['at'];
 function gmdate(string $format, ?int $timestamp=null): string {
     global $fixtureTime;
     return (new DateTimeImmutable('@'.($timestamp ?? $fixtureTime)))->format($format);
@@ -619,12 +624,20 @@ function gmdate(string $format, ?int $timestamp=null): string {
 $login = $in['login'];
 $db = new PDO($login['dsn'],$login['user'],$login['pass'],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);
 if ($db->getAttribute(PDO::ATTR_DRIVER_NAME)==='mysql') $db->exec("SET time_zone='+00:00'");
-else $db->exec('PRAGMA foreign_keys=ON');
-$raw = json_encode($in['resume'],JSON_THROW_ON_ERROR);
-$replies['resume'] = westy_workflow_receive($db,$in['settings'],westy_workflow_request($raw,$fixtureTime),hash('sha256',$raw));
-$replies['grant create'] = westy_workflow_grant_action($db,1,1,$in['grant']);
-$fixtureTime += 60;
-$replies['grant cancel'] = westy_workflow_grant_action($db,1,1,array_replace($in['grant'],['action'=>'cancel']));
+else {
+    $db->exec('PRAGMA foreign_keys=ON');
+    $db->sqliteCreateFunction('westy_close_self_recovered_schema_health',static fn():int=>1,0);
+}
+$replies = [];
+foreach ($in['events'] as $label=>[$fixtureTime,$event]) {
+    if (!isset($event['schema_version'])) {
+        $replies[$label] = westy_workflow_grant_action($db,1,1,$event);
+        continue;
+    }
+    $raw = json_encode($event,JSON_THROW_ON_ERROR);
+    $parsed = westy_workflow_request($raw,$fixtureTime,requireCloseSelfRecovered:static fn()=>westy_workflow_schema_ready($db,'close_self_recovered'));
+    $replies[$label] = westy_workflow_receive($db,$in['settings'],$parsed,hash('sha256',$raw),$fixtureTime);
+}
 echo json_encode($replies,JSON_THROW_ON_ERROR);
 PHP;
     $snapshot = null;
@@ -638,7 +651,7 @@ PHP;
         $child = proc_open([PHP_BINARY,'-d','disable_functions=gmdate','-r',$code,__DIR__.'/../lib/westy_workflow_grants.php'],
             [0=>['pipe','r'],1=>['pipe','w'],2=>STDERR],$pipes);
         if (!is_resource($child)) throw new RuntimeException('Could not start dated workflow fixture');
-        fwrite($pipes[0],json_encode(compact('login','settings','resume','grant','at'),JSON_THROW_ON_ERROR));
+        fwrite($pipes[0],json_encode(compact('login','settings','events'),JSON_THROW_ON_ERROR));
         fclose($pipes[0]);
         $output = stream_get_contents($pipes[1]);
         fclose($pipes[1]);
@@ -705,6 +718,30 @@ function ww_self_request(array $claim, int $event, int $when, int $version = 1):
         'summary'=>'The original alert cleared before any repair ran.','occurred_at'=>gmdate('Y-m-d\TH:i:s\Z',$when),
         'verification_method'=>'alert_self_recovery','evidence_sha256'=>str_repeat('a',64),'job_id'=>null,'job_completed_at'=>null,
         'alert_resolved_at'=>gmdate('Y-m-d\TH:i:s\Z',$when-900),'assignee_id'=>null]);
+}
+
+function ww_after_request(array $escalate, int $event, int $when, int $version = 2): array {
+    return array_replace(ww_self_request($escalate,$event,$when,$version),['verification_method'=>'alert_self_recovery_after_handoff']);
+}
+
+function ww_after_envelope(array $base): void {
+    $at = time();
+    $utc = static fn(int $stamp):string=>gmdate('Y-m-d\TH:i:s\Z',$stamp);
+    $close = ww_after_request($base,65000,$at);
+    $parse = static fn(array $request):array=>westy_workflow_request(json_encode($request,JSON_THROW_ON_ERROR),$at,null,static fn()=>true);
+    foreach ([900,86400] as $age) {
+        $valid = array_replace($close,['alert_resolved_at'=>$utc($at-$age)]);
+        ww_check(count($valid)===16 && $parse($valid)===$valid,"after-handoff envelope accepts recovery $age seconds ago");
+    }
+    foreach ([
+        ['alert_resolved_at'=>$utc($at-899)],['alert_resolved_at'=>$utc($at-86401)],['job_id'=>1],['job_completed_at'=>$utc($at)],
+        ['assignee_id'=>1],['evidence_sha256'=>str_repeat('A',64)],['summary'=>' '],['extra'=>null],
+        ['verification_method'=>'agent_read_only_check'],['verification_method'=>null],
+        ['verification_method'=>strtoupper($close['verification_method'])],['verification_method'=>$close['verification_method'].' '],
+    ] as $change) {
+        ww_error(fn()=>$parse(array_replace($close,$change)),'invalid_request','after-handoff invalid '.json_encode($change));
+    }
+    ww_error(fn()=>$parse(array_diff_key($close,['job_id'=>true])),'invalid_request','after-handoff missing nullable member');
 }
 
 function ww_self_send(PDO $pdo, array $settings, array $request): array {
@@ -924,6 +961,199 @@ function ww_self_conflicts(PDO $pdo, array $settings, array $base, array $v2stat
     ww_self_refused($pdo,$settings,ww_self_request($continued,41714,time(),3),'ticket_touched','merge before handoff but after claim');
 }
 
+function ww_after_cases(PDO $pdo, array $settings, array $base, array $v2status): array {
+    $now = time();
+    $handoff = $now-3600;
+    [$id,$escalate,$fresh] = ww_past_handoff($pdo,$base,$v2status,65536,$handoff,ticketId:50001);
+    $close = ww_after_request($escalate,65540,$now);
+    $result = ww_self_send($pdo,$settings,$close);
+    $expected = '{"ok":true,"action":"close_self_recovered","ticket_id":50001,"workflow_key":"00010001-aaaa-4aaa-8aaa-aaaaaaaaaaaa","version":3,"state":"closed_self_recovered","ticket_url":"https://safeharbor.8westit.com/ticket.php?id=50001","receipt_id":"00010004-aaaa-4aaa-8aaa-aaaaaaaaaaaa","replayed":false,"event_key":"00010004-aaaa-4aaa-8aaa-aaaaaaaaaaaa","tenant_slug":"8west","customer_id":"00000064-aaaa-4aaa-8aaa-aaaaaaaaaaaa","alert_key":"alert:65538"}';
+    ww_check(json_encode($result,JSON_UNESCAPED_SLASHES)===$expected,'assigned after-handoff closure receipt bytes');
+    $run = westy_workflow_ticket($pdo,1,$id);
+    $ticket = westy_workflow_row($pdo,'SELECT * FROM tickets WHERE tenant_id=? AND id=?',[1,$id]);
+    ww_check($ticket['status']==='resolved' && (int)$ticket['assignee_id']===1 && (int)$ticket['auto_close_eligible']===0
+        && $ticket['resolved_at']!==null && $ticket['resolved_at']===$run['closed_at'] && $run['updated_at']===$run['closed_at'],
+        'after-handoff closure preserves the assigned technician and closes ticket and run together');
+    ww_check($run['state']==='closed_self_recovered' && (int)$run['version']===3 && $run['job_id']===null && $run['job_completed_at']===null
+        && $run['alert_resolved_at']===gmdate('Y-m-d H:i:s',$now-900) && $run['summary']===$close['summary']
+        && $run['evidence_sha256']===$close['evidence_sha256'] && $run['billing_state']===null,'after-handoff evidence persists without a job or outbox');
+    $receipts = $pdo->prepare("SELECT * FROM westy_workflow_receipts WHERE tenant_id=? AND workflow_id=? AND action='close_no_action'");
+    $receipts->execute([1,$run['id']]);
+    $rows = $receipts->fetchAll(PDO::FETCH_ASSOC);
+    ww_check(count($rows)===1 && $rows[0]['event_key']===$close['event_key'] && (int)$rows[0]['version']===3
+        && $rows[0]['request_sha256']===hash('sha256',json_encode($close)) && ww_same(json_decode($rows[0]['response_json'],true),$result)
+        && $rows[0]['received_at']===$run['closed_at'],'one no-charge receipt binds the exact after-handoff request to its result');
+    $messages = westy_workflow_row($pdo,'SELECT COUNT(*) AS total FROM messages m JOIN tickets t ON t.id=m.ticket_id WHERE t.tenant_id=? AND t.id=?',[1,$id]);
+    ww_check((int)$messages['total']===3 && ww_last_message($pdo,1,$id)===['author_name'=>'Westy workflow','kind'=>'system',
+        'body'=>'Westy close_self_recovered: '.$close['summary']],'one system finding follows the claim and handoff');
+
+    $before = ww_snapshot($pdo);
+    ww_check(json_encode(ww_self_send($pdo,$settings,$close),JSON_UNESCAPED_SLASHES)===str_replace('"replayed":false','"replayed":true',$expected)
+        && ww_snapshot($pdo)===$before,'after-handoff replay returns the frozen wire receipt without writes');
+    ww_self_refused($pdo,$settings,array_replace($close,['summary'=>'Different recovery.']),'version_conflict','changed after-handoff summary on replay');
+    ww_self_refused($pdo,$settings,array_replace($close,['verification_method'=>'alert_self_recovery']),'version_conflict','changed method alone on replay');
+    ww_self_refused($pdo,$settings,array_replace($close,['event_key'=>ww_key(65541)]),'not_needs_human','fresh after-handoff close on a closed run');
+    ww_error(fn()=>ww_send($pdo,$settings,ww_takeback($fresh,3,65543,1,$now)),'not_needs_human','takeback after a self-recovered handoff');
+    $s1 = ww_send($pdo,$settings,array_replace($base,['action'=>'status','event_key'=>ww_key(65542),'workflow_key'=>$fresh['workflow_key'],'alert_key'=>$fresh['alert_key']]));
+    $s2 = ww_send($pdo,$settings,$fresh);
+    ww_check($s1['state']==='closed_self_recovered' && $s1['version']===3 && $s2['state']===$s1['state'] && $s2['version']===3
+        && $s2['pending_grant']===null && $s2['ticket']['assignee_id']===1 && ww_snapshot($pdo)===$before,
+        'closed handoff v1/v2 status and refused takeback leave all rows alone');
+
+    [$unassigned,$escalate] = ww_past_handoff($pdo,$base,$v2status,65600,$handoff,assignee:null);
+    $close = ww_after_request($escalate,65604,$now);
+    $early = ['alert_resolved_at'=>gmdate('Y-m-d\TH:i:s\Z',$handoff-1)];
+    foreach ([1,3] as $version) {
+        ww_self_refused($pdo,$settings,array_replace($close,['expected_version'=>$version]),'version_conflict',"handoff version off by one ($version)");
+    }
+    ww_self_refused($pdo,$settings,array_replace($close,$early,['expected_version'=>1]),'version_conflict','stale version precedes early recovery');
+    ww_self_refused($pdo,$settings,array_replace($close,$early),'recovered_before_handoff','recovery one second before receipt');
+    $close['alert_resolved_at'] = gmdate('Y-m-d\TH:i:s\Z',$handoff);
+    $accepted = ww_self_send($pdo,$settings,$close);
+    $ticket = westy_workflow_row($pdo,'SELECT status,assignee_id FROM tickets WHERE tenant_id=? AND id=?',[1,$unassigned]);
+    ww_check($accepted['version']===3 && $accepted['state']==='closed_self_recovered' && $ticket===['status'=>'resolved','assignee_id'=>null],
+        'an unassigned ticket can close on recovery in the exact second of the handoff');
+    return $run;
+}
+
+function ww_after_touches(PDO $pdo, array $settings, array $base, array $v2status): void {
+    $now = time();
+    $handoff = $now-3600;
+    foreach (['tech','note','client','assignee','status','priority','merged away','merged in','time','cancelled grant','pending assignee grant'] as $i=>$kind) {
+        $seed = 65700+$i*10;
+        [$id,$escalate] = ww_past_handoff($pdo,$base,$v2status,$seed,$handoff);
+        $close = ww_after_request($escalate,$seed+4,$now);
+        $date = gmdate('Y-m-d H:i:s',$handoff);
+        if (in_array($kind,['tech','note','client'],true)) {
+            $pdo->prepare("INSERT INTO messages(ticket_id,author_name,kind,body,created_at) VALUES(?,'Person',?,'Investigating',?)")->execute([$id,$kind,$date]);
+        } elseif ($kind==='time') {
+            $pdo->prepare('INSERT INTO time_entries(tenant_id,ticket_id) VALUES(?,?)')->execute([1,$id]);
+        } elseif ($kind==='merged in') {
+            $pdo->prepare("INSERT INTO tickets(tenant_id,client_id,status,merged_into_id,resolved_at) VALUES(1,1,'resolved',?,?)")->execute([$id,$date]);
+        } elseif (in_array($kind,['cancelled grant','pending assignee grant'],true)) {
+            $grant = ['action'=>'create','ticket_id'=>$id,'workflow_key'=>$close['workflow_key'],'expected_version'=>2,'grant_key'=>ww_key($seed+5)];
+            westy_workflow_grant_action($pdo,1,1,$grant);
+            if ($kind==='cancelled grant') westy_workflow_grant_action($pdo,1,1,array_replace($grant,['action'=>'cancel']));
+        } else {
+            $change = match ($kind) {
+                'assignee'=>'assignee_id=5','status'=>"status='waiting'",'priority'=>"priority='urgent'",'merged away'=>'merged_into_id=50001',
+            };
+            $pdo->prepare("UPDATE tickets SET $change WHERE tenant_id=? AND id=?")->execute([1,$id]);
+        }
+        if (in_array($kind,['note','priority','time'],true)) {
+            $owned = westy_workflow_ticket($pdo,1,$id);
+            ww_check($owned['state']==='human_owned' && (int)$owned['version']===3,"$kind trigger transfers the handoff to a human");
+        }
+        ww_self_refused($pdo,$settings,$close,'ticket_touched','after-handoff '.$kind);
+        if (in_array($kind,['tech','note','client','status','merged away','time'],true)) {
+            // Exercise the independently stored activity even if a takeover was not recorded.
+            $pdo->prepare("UPDATE westy_workflows SET state='needs_human',version=2 WHERE tenant_id=? AND ticket_id=?")->execute([1,$id]);
+            ww_self_refused($pdo,$settings,$close,'ticket_touched','stored after-handoff '.$kind);
+        }
+        if ($kind==='priority') {
+            ww_self_refused($pdo,$settings,array_replace($close,['expected_version'=>1]),'ticket_touched','human ownership precedes stale version');
+            ww_self_refused($pdo,$settings,array_replace($close,['customer_id'=>ww_key(8121)]),'binding_changed','wrong active customer precedes human ownership');
+        }
+    }
+
+    $handoff = $now-7*3600;
+    [$id,$escalate,$fresh] = ww_past_handoff($pdo,$base,$v2status,65900,$handoff);
+    $grantAt = $handoff+21600;
+    $grant = ww_send_at($pdo,$settings,ww_takeback($fresh,2,65904,1,$grantAt),$grantAt);
+    ww_check($grant['pending_grant']['issuer']==='system','takeback left a pending system grant at this handoff');
+    $close = ww_after_request($escalate,65906,$now);
+    ww_self_refused($pdo,$settings,$close,'version_conflict','pending system grant on an untouched handoff');
+    $close['alert_resolved_at'] = gmdate('Y-m-d\TH:i:s\Z',$handoff-1);
+    ww_self_refused($pdo,$settings,$close,'version_conflict','pending system grant precedes early recovery');
+    $pdo->prepare("INSERT INTO messages(ticket_id,author_name,kind,body,created_at) VALUES(?,'Technician','note','Investigating',?)")
+        ->execute([$id,gmdate('Y-m-d H:i:s',$now)]);
+    $pdo->prepare("UPDATE westy_workflows SET state='needs_human',version=2 WHERE tenant_id=? AND ticket_id=?")->execute([1,$id]);
+    ww_self_refused($pdo,$settings,$close,'ticket_touched','stored note precedes the pending system grant');
+}
+
+function ww_after_states(PDO $pdo, array $settings, array $base, array $v2status): void {
+    $now = time();
+    [$claim,$id] = ww_self_claim($pdo,$settings,$base,66000);
+    $close = ww_after_request($claim,66004,$now,1);
+    ww_self_refused($pdo,$settings,$close,'not_needs_human','new method on a working run at version one');
+    ww_self_refused($pdo,$settings,array_replace($close,['expected_version'=>2,'alert_resolved_at'=>gmdate('Y-m-d\TH:i:s\Z',$now-3600)]),
+        'not_needs_human','working state precedes wrong version and early alert');
+    // A hardware outcome can set needs_human without an escalation receipt.
+    $pdo->prepare("UPDATE tickets SET status='open' WHERE tenant_id=? AND id=?")->execute([1,$id]);
+    $pdo->prepare("UPDATE westy_workflows SET state='needs_human',version=2 WHERE tenant_id=? AND ticket_id=?")->execute([1,$id]);
+    ww_self_refused($pdo,$settings,array_replace($close,['expected_version'=>2]),'not_needs_human','hardware handoff without an escalation receipt');
+    foreach (['resolved','closed_no_action'] as $i=>$state) {
+        $seed = 66010+$i*10;
+        [$claim] = ww_self_claim($pdo,$settings,$base,$seed);
+        $event = ww_close_request($claim,$seed+3,time());
+        if ($state==='resolved') $event = array_replace($event,['action'=>'resolve','verification_method'=>'agent_job_and_alert_recovery','alert_resolved_at'=>$event['occurred_at']]);
+        $closed = ww_send($pdo,$settings,$event);
+        ww_check($closed['state']===$state,'fixture closed through '.$event['action']);
+        ww_self_refused($pdo,$settings,ww_after_request($claim,$seed+4,$now),'not_needs_human','after-handoff method on '.$state);
+    }
+    foreach (['closed_at','evidence_sha256','job_id','outbox'] as $i=>$evidence) {
+        $seed = 66040+$i*10;
+        [$id,$escalate] = ww_past_handoff($pdo,$base,$v2status,$seed,$now-3600);
+        if ($evidence==='outbox') {
+            $run = westy_workflow_ticket($pdo,1,$id);
+            $pdo->prepare('INSERT INTO westy_billing_outbox(tenant_id,workflow_id,event_key) VALUES(?,?,?)')->execute([1,$run['id'],'existing-'.$seed]);
+        } else {
+            $value = match ($evidence) { 'closed_at'=>gmdate('Y-m-d H:i:s',$now), 'evidence_sha256'=>str_repeat('b',64), 'job_id'=>71 };
+            $pdo->prepare("UPDATE westy_workflows SET $evidence=? WHERE tenant_id=? AND ticket_id=?")->execute([$value,1,$id]);
+        }
+        ww_self_refused($pdo,$settings,ww_after_request($escalate,$seed+4,$now),'not_needs_human','handoff with existing '.$evidence);
+    }
+}
+
+function ww_after_bindings(PDO $pdo, array $settings, array $base): void {
+    // Give the non-operational customer an independent binding history on both databases.
+    $customer = ww_key(66110);
+    $pdo->prepare('INSERT INTO clients(id,tenant_id) VALUES(?,1),(?,1)')->execute([66111,66112]);
+    $pdo->prepare("INSERT INTO suite_customer_sync_bindings(tenant_id,client_id,customer_id,status) VALUES(1,?,?,'active')")->execute([66111,$customer]);
+    [$local,,$fresh] = ww_human_case($pdo,$settings,array_replace($base,['customer_id'=>$customer]),66100);
+    $event = array_replace($base,['workflow_key'=>$local['workflow_key'],'alert_key'=>$fresh['alert_key'],'customer_id'=>$customer]);
+    $close = ww_after_request($event,66108,time());
+    ww_self_refused($pdo,$settings,array_replace($close,['customer_id'=>$base['customer_id']]),'binding_changed','after-handoff wrong active customer');
+    ww_self_refused($pdo,$settings,array_replace($close,['alert_key'=>$base['alert_key']]),'binding_changed','after-handoff wrong alert');
+    // ww_no_action_cases created a live claim in the internal tenant with this workflow key.
+    $foreignKey = ww_key(8123);
+    ww_check(westy_workflow_row($pdo,'SELECT id FROM westy_workflows WHERE tenant_id=? AND workflow_key=?',[3,$foreignKey])!==null,
+        'other tenant has the workflow used by the cross-tenant request');
+    ww_self_refused($pdo,$settings,array_replace($close,['workflow_key'=>$foreignKey]),'binding_changed','foreign workflow under the local tenant slug');
+    $binding = $pdo->prepare('UPDATE suite_customer_sync_bindings SET status=?,client_id=? WHERE tenant_id=? AND customer_id=?');
+    foreach ([['inactive',66111],['active',66112]] as [$status,$client]) {
+        $binding->execute([$status,$client,1,$customer]);
+        ww_self_refused($pdo,$settings,$close,'binding_changed',"after-handoff $status binding to client $client");
+    }
+    $binding->execute(['active',66111,1,$customer]);
+    $row = westy_workflow_row($pdo,'SELECT id FROM suite_customer_sync_bindings WHERE tenant_id=? AND customer_id=?',[1,$customer]);
+    $pdo->prepare("INSERT INTO suite_customer_sync_events(tenant_id,binding_id,status) VALUES(?,?,'inactive')")->execute([1,$row['id']]);
+    ww_self_refused($pdo,$settings,$close,'binding_changed','after-handoff non-operational customer with an active binding');
+}
+
+/** A real resume and second escalation with historical receipt times; the race uses the consumed grant as a lock. */
+function ww_after_second_handoff(PDO $pdo, ?array $login, array $settings, array $base, array $v2status, int $seed, bool $closeNow): array {
+    $now = time();
+    $firstAt = $now-8*3600;
+    $secondAt = $now-3600;
+    [$id,$escalate,$fresh] = ww_past_handoff($pdo,$base,$v2status,$seed,$firstAt);
+    $grantAt = $firstAt+21600;
+    $grant = ww_takeback($fresh,2,$seed+4,1,$grantAt);
+    ww_send_at($pdo,$settings,$grant,$grantAt);
+    $resume = array_replace($fresh,['action'=>'resume','event_key'=>ww_key($seed+6),'expected_version'=>2,'grant_key'=>$grant['grant_key'],
+        'continuation_key'=>ww_key($seed+7),'summary'=>'Prior commands were not dispatched.','occurred_at'=>gmdate('Y-m-d\TH:i:s\Z',$secondAt-60)]);
+    $again = array_replace($escalate,['event_key'=>ww_key($seed+8),'expected_version'=>3,'occurred_at'=>gmdate('Y-m-d\TH:i:s\Z',$secondAt)]);
+    $close = ww_after_request($again,$seed+9,$now,4);
+    $events = ['resume'=>[$secondAt-60,$resume],'escalate'=>[$secondAt,$again]];
+    if ($closeNow) $events['close'] = [$now,$close];
+    $replies = ww_dated_events($pdo,$login,$settings,$events);
+    ww_check($replies['resume']['state']==='working' && $replies['resume']['version']===3 && $replies['resume']['grant_key']===$grant['grant_key']
+        && $replies['escalate']['state']==='needs_human' && $replies['escalate']['version']===4,'consumed grant returned the same run before the second handoff');
+    if ($closeNow) ww_check($replies['close']['state']==='closed_self_recovered' && $replies['close']['version']===5
+        && $replies['close']['ticket_id']===$id,'consumed older grant permits closure at the second handoff version');
+    return [$id,$close,$grant['grant_key']];
+}
+
 /** The same receiver scenarios run against SQLite and the actual migrated MySQL tables. */
 function ww_no_action_cases(PDO $pdo, array $settings, array $base): array {
     $claim = array_replace($base, ['event_key'=>ww_key(8100),'workflow_key'=>ww_key(8101),'alert_key'=>'alert:8102']);
@@ -1114,6 +1344,7 @@ if (!$mysql) {
     });
     ww_prior_replies($pdo,$settings,$p,$v2status);
     ww_self_envelope($p,$v2status);
+    ww_after_envelope($p);
     ww_self_unavailable($pdo,$settings,$p);
     $pdo->sqliteCreateFunction('westy_close_self_recovered_schema_health', static fn():int=>0, 0);
     ww_self_unavailable($pdo,$settings,$p);
@@ -1123,5 +1354,10 @@ if (!$mysql) {
         BEGIN SELECT RAISE(IGNORE); END");
     ww_self_cases($pdo,$settings,$p,$v2status);
     ww_self_conflicts($pdo,$settings,$p,$v2status);
+    ww_after_cases($pdo,$settings,$p,$v2status);
+    ww_after_touches($pdo,$settings,$p,$v2status);
+    ww_after_states($pdo,$settings,$p,$v2status);
+    ww_after_bindings($pdo,$settings,$p);
+    ww_after_second_handoff($pdo,null,$settings,$p,$v2status,66200,true);
 }
 echo 'PASS ' . $checks . ' Westy workflow checks (' . $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) . ").\n";

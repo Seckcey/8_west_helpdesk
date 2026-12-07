@@ -248,6 +248,29 @@ function westy_workflow_touched(PDO $pdo, int $tenantId, array $ticket, array $r
     return westy_workflow_human_activity_since($pdo,$tenantId,(int)$ticket['id'],$handoff['received_at']);
 }
 
+/** Receive holds the ticket and run locks. Check the current escalation and its grant history before closing. */
+function westy_workflow_recovered_after_handoff_guard(PDO $pdo, int $tenantId, array $ticket, array $run, array $p): void
+{
+    if ($run['state'] !== 'needs_human' || $run['closed_at'] !== null || $run['evidence_sha256'] !== null || $run['job_id'] !== null
+        || westy_workflow_has_closure($pdo,$tenantId,(int)$run['id'])) throw new WestyWorkflowConflict('not_needs_human');
+    $handoff = westy_workflow_handoff($pdo,$tenantId,$run);
+    if (!$handoff) throw new WestyWorkflowConflict('not_needs_human');
+
+    $history = $pdo->prepare('SELECT expected_version,cancelled_at,pending_workflow_id,create_response,created_at FROM westy_workflow_grants
+        WHERE tenant_id=? AND workflow_id=? ORDER BY id'.westy_workflow_lock($pdo));
+    $history->execute([$tenantId,$run['id']]);
+    $grants = $history->fetchAll(PDO::FETCH_ASSOC);
+    if (westy_workflow_touched($pdo,$tenantId,$ticket,$run,$handoff,$grants)
+        || westy_workflow_row($pdo,'SELECT id FROM time_entries WHERE tenant_id=? AND ticket_id=? LIMIT 1',[$tenantId,(int)$ticket['id']])) {
+        throw new WestyWorkflowConflict('ticket_touched');
+    }
+    foreach ($grants as $grant) {
+        if ($grant['pending_workflow_id'] !== null) throw new WestyWorkflowConflict('version_conflict');
+    }
+    if ((int)$run['version'] !== $p['expected_version']) throw new WestyWorkflowConflict('version_conflict');
+    if (strtotime($p['alert_resolved_at']) < strtotime($handoff['received_at'].' UTC')) throw new WestyWorkflowConflict('recovered_before_handoff');
+}
+
 /** Record one system grant under the receiver's locks. Only resume can transfer the ticket. */
 function westy_workflow_takeback(PDO $pdo, int $tenantId, array $binding, array $ticket, array $run, array $p, string $requestHash, string $now): array
 {
