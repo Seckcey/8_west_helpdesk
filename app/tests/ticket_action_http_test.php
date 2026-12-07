@@ -70,13 +70,16 @@ try {
         [7009, 1, 11, 31, 'Old survey', 'email', 'open'],
         [7010, 1, 11, 31, 'Undo came late', 'email', 'open'],
         [7011, 1, 11, 33, 'Contact of another client', 'email', 'open'],   // same tenant, but the contact is Bayside Realty's
-        [7012, 1, 11, null, 'Older portal request', 'portal', 'open'],
+        [7013, 1, 11, null, 'Older portal request', 'portal', 'open'],
+        [7014, 1, 11, null, 'Long requester address', 'portal', 'open'],
         [8001, 2, 21, null, 'Another tenant', 'email', 'open'],
     ] as $row) {
         $t->execute($row);
     }
-    $pdo->exec("INSERT INTO portal_ticket_requesters (ticket_id, tenant_id, client_id, subject, identity_tenant_slug, requester_email)
-        VALUES (7007, 1, 11, 't1u5', 'synthetic-one', 'priya@example.test'), (7012, 1, 11, 't1u6', 'synthetic-one', NULL)");
+    $overLimit = str_repeat('a', 64) . '@' . str_repeat('b', 60) . '.' . str_repeat('c', 60) . '.test';
+    $pdo->prepare("INSERT INTO portal_ticket_requesters (ticket_id, tenant_id, client_id, subject, identity_tenant_slug, requester_email)
+        VALUES (7007, 1, 11, 't1u5', 'synthetic-one', 'priya@example.test'), (7013, 1, 11, 't1u6', 'synthetic-one', NULL),
+               (7014, 1, 11, 't1u7', 'synthetic-one', ?)")->execute([$overLimit]);
     $portalBinding = portal_prepare_binding($pdo, 'synthetic-one', 1, 11, 101, 'Prepared for the portal reply fixture.');
     $pdo->exec("INSERT INTO messages (ticket_id, author_name, kind, body) VALUES (7007, 'Priya Anand', 'client', 'The front desk cannot print.')");
     $pdo->exec("INSERT INTO messages (ticket_id, author_name, kind, body) VALUES (7006, 'Dana Whitfield', 'client', 'First message'), (7006, 'Dana Whitfield', 'client', 'Second message')");
@@ -120,6 +123,7 @@ try {
         $config = require $app . '/config/config.sample.php';
         $config['app_env'] = 'dev';
         $config['force_https'] = false;
+        $config['portal']['enabled'] = true;
         $config['db'] = ['host' => $host, 'port' => (int)$port, 'user' => $dbUser, 'pass' => $dbPass, 'name' => $database, 'charset' => 'utf8mb4'];
         $config['storage']['attachments_dir'] = $root . '/attachments';
         file_put_contents($root . '/config/config.php', '<?php return ' . var_export($config, true) . ';');
@@ -468,11 +472,22 @@ try {
             && ($recipient === null || str_starts_with($newMail[0]['subject'], "[#{$id}] ")), $case);
     };
     portal_transition_binding($pdo, (int)$portalBinding['id'], 'synthetic-one', 1, 11, 101, 'active', 'Portal reply fixture enabled.');
+    $staffPage = $http('GET', '/ticket.php?id=7007', 102, null, []);
+    $check($staffPage['status'] === 200 && str_contains($staffPage['body'], 'id="composer-hint"')
+        && !str_contains(html_entity_decode($staffPage['body'], ENT_QUOTES | ENT_HTML5, 'UTF-8'), 'priya@example.test'),
+        'the rendered staff ticket omits the stored requester address');
     $portalSend(7007, 'priya@example.test', 'A public reply emails the portal requester once.');
+    $portalLink = 'https://safeharbor.8westit.com/portal/ticket.php?id=7007';
+    $requesterMail = $mail(7007)[0]['body_text'];
+    $check(str_contains($requesterMail, "You can also open this request in the support portal:\n" . $portalLink)
+        && !str_contains($requesterMail, 'Owners and admins'), 'the requester gets a direct link to their own request');
     $portalSend(7007, null, 'An internal note stays on the ticket.', 'note');
-    $portalSend(7012, null, 'A request with no stored email still saves its reply.');
+    $portalSend(7013, null, 'A request with no stored email still saves its reply.');
+    $portalSend(7014, null, 'A request with a stored 191-byte email saves its reply without queuing mail.');
     $pdo->exec('UPDATE tickets SET contact_id=31 WHERE tenant_id=1 AND id=7007');
     $portalSend(7007, 'dana@example.test', 'An attached contact receives the only email.');
+    $check(str_contains($mail(7007)[1]['body_text'], "Owners and admins of your business can also open this request in the support portal:\n" . $portalLink),
+        'the attached contact gets the owners and admins link even though the ticket has a portal requester');
     $pdo->exec('UPDATE tickets SET contact_id=32 WHERE tenant_id=1 AND id=7007');
     $portalSend(7007, 'priya@example.test', 'A machine contact leaves delivery to the requester.');
     $pdo->exec('UPDATE tickets SET contact_id=NULL WHERE tenant_id=1 AND id=7007');

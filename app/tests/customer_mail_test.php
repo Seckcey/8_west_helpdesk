@@ -123,6 +123,11 @@ mail_check('a reply to a real contact queues one email with the threading subjec
     && $queued[0]['subject'] === '[#12] Front desk printer is offline' && (int)$queued[0]['ticket_id'] === 12);
 mail_check('the queued reply is the plain-words email with the portal link for that client',
     $queued[0]['body_text'] === $reply);
+$contactBody = "Maya from Harbor IT replied to your request \"Front desk printer is offline\":\n\n"
+    . "Is the blue power light on?\n\nTo answer, reply to this email.\n"
+    . "Owners and admins of your business can also open this request in the support portal:\n"
+    . $link . "\n\nHarbor IT support";
+mail_check('the entire contact reply is unchanged', $queued[0]['body_text'] === $contactBody);
 mail_notify_reply(['id' => 13, 'tenant_id' => 1, 'client_id' => 12, 'subject' => 'Scanner'], 'sam@tannerengineering.example', 'Maya Reyes', 'Fixed.');
 mail_check('a client without portal access gets the same email without a link',
     ! str_contains((string)$pdo->query('SELECT body_text FROM mail_queue WHERE ticket_id = 13')->fetchColumn(), '/portal/'));
@@ -131,6 +136,14 @@ foreach (['mailer-daemon@remote.example', 'no-reply@remote.example', 'bounces@re
 }
 mail_check('a machine address is still never mailed',
     (int)$pdo->query('SELECT COUNT(*) FROM mail_queue')->fetchColumn() === 2);
+
+mail_notify_reply($ticket, 'priya@example.test', 'Maya Reyes', 'Is the blue power light on?', true);
+$requesterMail = $pdo->prepare('SELECT body_text FROM mail_queue WHERE ticket_id = ? AND to_addr = ?');
+$requesterMail->execute([12, 'priya@example.test']);
+$requesterBody = $requesterMail->fetchColumn();
+mail_check('the portal requester can answer by email or open their own request without a role qualifier',
+    is_string($requesterBody) && str_contains($requesterBody, "To answer, reply to this email.\nYou can also open this request in the support portal:\n" . $link)
+    && !str_contains($requesterBody, 'Owners and admins'));
 
 echo "Customer mail: {$checks} checks, {$failures} failures\n";
 exit($failures === 0 ? 0 : 1);

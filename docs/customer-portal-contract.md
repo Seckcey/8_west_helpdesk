@@ -12,6 +12,7 @@ binding, and `portal.requester_reply_email` is true (the default). Switching it 
 delivery only. Membership is checked at sign-in, so an individual removed later can still
 receive replies to their own request while that client binding is active. Internal notes
 stay with staff. Resolution emails and surveys still require a mailable contact.
+The portal session's verified email is also stored server-side in `portal_desktop_handoffs.identity_json` (five-minute handoff, set to NULL on consume) and `$_SESSION['desktop_renewal']`, where it contributes to the SHA-256 `authority_key` hash. The raw session email is never sent to the browser, Milepost, or logs.
 
 **Settings/access privacy change (deployed October 21, 2026; signed-in acceptance pending):**
 [The settings and requester privacy release record](settings-access-release.md)

@@ -204,9 +204,10 @@ if (!$summaryPost && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['repl
                 ticket_change_status($ticket, 'in_progress', false);
             }
             // The composer and the mail queue use the same reply recipient.
-            $recipient = ticket_reply_audience($ticket)['recipient'];
-            if ($recipient !== null) {
-                mail_notify_reply($ticket, $recipient, $user['full_name'], $body);
+            $audience = ticket_reply_audience($ticket);
+            if ($audience['recipient'] !== null) {
+                mail_notify_reply($ticket, $audience['recipient'], $user['full_name'], $body,
+                    isPortalRequester: $audience['via'] === 'portal_email');
             }
         }
     }

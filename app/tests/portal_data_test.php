@@ -24,6 +24,11 @@ function portal_csrf_token(): string
     return str_repeat('c', 64);
 }
 
+function utf8_clean(string $s): string
+{
+    return mb_scrub($s, 'UTF-8');
+}
+
 require_once __DIR__ . '/../lib/portal_data.php';
 require_once __DIR__ . '/../lib/portal_render.php';
 
@@ -52,6 +57,9 @@ function portal_data_expect(string $name, string $class, callable $operation): v
     }
     portal_data_check($name, false);
 }
+
+portal_data_check('a portal request can record an address with an already loaded UTF-8 cleaner',
+    portal_requester_email(['email'=>' priya@example.test ']) === 'priya@example.test');
 
 portal_data_check('lowercase ASCII tenant slug validates',
     portal_identity_tenant_slug('client-42') === 'client-42');

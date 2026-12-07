@@ -153,18 +153,20 @@ $portalTicket = $pdo->prepare("INSERT INTO tickets (tenant_id,client_id,subject,
 $requester = $pdo->prepare("INSERT INTO portal_ticket_requesters (ticket_id,tenant_id,client_id,subject,identity_tenant_slug,requester_email)
     VALUES (?,1,1,'t1u5','test-client',?)");
 $person = 'requester@example.test';
-foreach ([...$machineSenders, 'bad address', $person] as $address) {
+$atLimit = str_repeat('a', 63) . '@' . str_repeat('b', 60) . '.' . str_repeat('c', 60) . '.test';
+$overLimit = 'a' . $atLimit;
+foreach ([...$machineSenders, 'bad address', $overLimit, $atLimit, $person] as $address) {
     $portalTicket->execute();
     $id = (int)$pdo->lastInsertId();
     $requester->execute([$id, $address]);
     $row = ['id'=>$id, 'tenant_id'=>1, 'client_id'=>1, 'contact_id'=>null, 'subject'=>'Portal help'];
     $audience = ticket_reply_audience($row);
-    $expected = $address === $person ? $person : null;
+    $expected = in_array($address, [$person, $atLimit], true) ? $address : null;
     check("the stored address selects the correct audience for {$address}",
         array_key_exists('recipient', $audience) && $audience['recipient'] === $expected
         && $audience['contact'] === null && $audience['via'] === ($expected === null ? 'portal' : 'portal_email'));
     $before = mail_count();
-    if ($audience['recipient'] !== null) mail_notify_reply($row, $audience['recipient'], 'Tech', 'Your portal reply.');
+    if ($audience['recipient'] !== null) mail_notify_reply($row, $audience['recipient'], 'Tech', 'Your portal reply.', isPortalRequester: true);
     check("the queue receives only the intended reply for {$address}",
         mail_count() === $before + ($expected === null ? 0 : 1) && mail_to($address) === ($expected === null ? 0 : 1));
 }

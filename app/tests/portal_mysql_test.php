@@ -367,8 +367,17 @@ $storedEmail = $pdo->prepare('SELECT requester_email FROM portal_ticket_requeste
 $storedEmail->execute([$customerTicketId]);
 portal_mysql_check('the portal ticket stores the signed-in requester address',
     $storedEmail->fetchColumn() === 'customer@example.test');
+$domain = str_repeat('b', 60) . '.' . str_repeat('c', 60) . '.test';
+$atLimit = str_repeat('a', 63) . '@' . $domain;
+$overLimit = 'a' . $atLimit;
+portal_mysql_check('the 191-byte requester address is a well-formed email', strlen($overLimit) === 191
+    && filter_var($overLimit, FILTER_VALIDATE_EMAIL) === $overLimit);
+$id = portal_create_ticket($pdo, 1, 11, 'client_owner', 'Acme Customer', 'Queue limit', 'normal',
+    'Created with a 190-byte email.', portal_requester_test_identity(1, 11) + ['email'=>$atLimit]);
+$storedEmail->execute([$id]);
+portal_mysql_check('a 190-byte requester address is stored in full', $storedEmail->fetchColumn() === $atLimit);
 foreach ([[], ['email'=>null], ['email'=>['person@example.test']], ['email'=>'not-an-address'],
-          ['email'=>str_repeat('a', 321)], ['email'=>'MAILER-DAEMON@example.test']] as $emailFields) {
+          ['email'=>$overLimit], ['email'=>'MAILER-DAEMON@example.test']] as $emailFields) {
     $id = portal_create_ticket($pdo, 1, 11, 'client_owner', 'Acme Customer', 'Another request', 'normal',
         'Created without a usable email.', portal_requester_test_identity(1, 11) + $emailFields);
     $storedEmail->execute([$id]);

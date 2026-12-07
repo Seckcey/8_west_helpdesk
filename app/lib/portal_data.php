@@ -12,6 +12,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/service_goals.php';
 require_once __DIR__ . '/managed_customer_status.php';
 require_once __DIR__ . '/portal_ticket_access.php';
+require_once __DIR__ . '/ticket_mail_address.php';
 
 class PortalDataException extends RuntimeException
 {
@@ -668,7 +669,6 @@ function portal_requester_email(?array $identity): ?string
     $email = $identity['email'] ?? null;
     if (! is_string($email)) return null;
     require_once __DIR__ . '/utf8.php';
-    require_once __DIR__ . '/ticket_changes.php';
     try {
         return ticket_requester_address(utf8_clean($email));
     } catch (Throwable) {

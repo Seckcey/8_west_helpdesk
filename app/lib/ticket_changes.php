@@ -12,6 +12,8 @@
  */
 declare(strict_types=1);
 
+require_once __DIR__ . '/ticket_mail_address.php';
+
 /** Waiting parks a ticket; housekeeping brings it back to Open after this long without a reply. */
 const TICKET_WAITING_HOURS = 72;
 
@@ -35,21 +37,6 @@ const TICKET_NOTICE_LATE = ' (too late to be sure: it may have been sent)';
  * sent, whether or not the database account may remove the row. Asking again sets the real time.
  */
 const TICKET_SURVEY_WITHDRAWN_AT = '1970-01-01 00:00:00';
-
-/** Addresses that are machines, not people. Mail-loop protection: they are never written to. */
-function ticket_machine_address(string $email): bool
-{
-    return preg_match('/^(mailer-daemon|postmaster|no-?reply|donotreply|bounce[s]?|autoreply)@/i', $email) === 1;
-}
-
-/** Apply the same address checks when a requester is recorded and when a reply is sent. */
-function ticket_requester_address(mixed $value): ?string
-{
-    if (! is_string($value)) return null;
-    $email = trim($value);
-    return strlen($email) <= 320 && filter_var($email, FILTER_VALIDATE_EMAIL) !== false
-        && ! ticket_machine_address($email) ? $email : null;
-}
 
 function ticket_first_name(string $name): string
 {

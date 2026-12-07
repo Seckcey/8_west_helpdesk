@@ -504,7 +504,8 @@ with a verified, mailable address, a staff reply goes to the requester while the
 belongs to its original client, that binding is active and the ticket has no mailable contact. Setting the switch to
 `false` stops requester mail. Contacts still receive replies and new requests still store
 the verified address. Existing requester rows keep NULL. Only contacts receive resolution
-emails and surveys. The current mail queue accepts addresses up to 190 characters.
+emails and surveys. Requester addresses over the queue's 190-byte limit are stored as NULL on new requests and skipped on delivery.
+To keep the “reply to this email” promise that `cron/graph_poll.php` and `cron/imap_poll.php` honor today, fix `cron/support_mail_poll.php` (it holds a non-contact requester's answer as `held:thread-sender-mismatch`) or turn `portal.requester_reply_email` off before scheduling that scoped poll.
 Check the effective switch on the server with this command.
 
 ```bash
