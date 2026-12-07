@@ -755,10 +755,30 @@ Reapplying 036 alone would shrink the receipt action enum.
 SELECT westy_close_no_action_schema_health(), westy_close_self_recovered_schema_health();
 ```
 
-Migration 042 captures the accounts with a routine-level EXECUTE grant on
-`westy_close_no_action_schema_health` before replacing it and grants each of
-them EXECUTE on both health functions. The migration account needs to read
-`mysql.procs_priv` and issue those routine grants. A replay repeats the capture.
+Migration 042 saves each user and host with a routine-level `EXECUTE` grant on
+`westy_close_no_action_schema_health` in the InnoDB table `westy_042_execute_grantees`.
+It preserves exact hosts and anonymous accounts (an empty user name). Each
+replay adds any current grantees to the saved list. The migration account needs
+read access to `mysql.procs_priv`, the migration's DDL privileges, and authority
+to grant `EXECUTE` on both functions in the Safeharbor database. Before either
+function is dropped, 042 reissues the old function's grant for every saved account.
+It also checks the migration account can grant itself `EXECUTE` on the newly
+created helper. This catches a grant option scoped only to the old function,
+which disappears when that function is dropped.
+After recreating the functions it grants each account `EXECUTE` on both.
+Only `EXECUTE` carries over. An operator who needs `ALTER ROUTINE` or
+`WITH GRANT OPTION` on a recreated function must grant it separately.
+
+On an intact 041 or 042 installation, a preflight access denial leaves the
+installed health functions and their grants in place. A later interruption can leave either function missing
+or returning zero, and the receiver can return `invalid_action`. Keep the write
+freeze and leave `westy_042_execute_grantees` in place. Correct the reported error
+(for example, grant authority or a metadata lock), then rerun the same 042
+migration from the beginning in a fresh connection. If the old function is
+missing, the replay creates a zero-health target for its grant preflight. On
+success it removes the helper procedure and drops the saved table last. Verify
+both health results as the runtime account before ending the freeze.
+
 If the old function had no explicit grantees, the migration still completes.
 For that case and for a fresh install, grant both functions to the existing
 runtime user and host, substituting the actual account for the placeholders.

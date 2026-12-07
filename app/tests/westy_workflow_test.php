@@ -606,8 +606,51 @@ ww_takeback_windows($pdo,$settings,$p,$v2status);
 ww_takeback_binding_cases($pdo,$settings,$p);
 if (!$mysql) ww_takeback_tenants($pdo,$settings,$p,20900);
 
+/** Freeze the PHP wall clock only for the three replies that put it on the wire. */
+function ww_dated_replies(PDO $pdo, ?array $login, array $settings, array $resume, array $grant, int $at): array {
+    $code = <<<'PHP'
+require $argv[1];
+$in = json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);
+$fixtureTime = $in['at'];
+function gmdate(string $format, ?int $timestamp=null): string {
+    global $fixtureTime;
+    return (new DateTimeImmutable('@'.($timestamp ?? $fixtureTime)))->format($format);
+}
+$login = $in['login'];
+$db = new PDO($login['dsn'],$login['user'],$login['pass'],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);
+if ($db->getAttribute(PDO::ATTR_DRIVER_NAME)==='mysql') $db->exec("SET time_zone='+00:00'");
+else $db->exec('PRAGMA foreign_keys=ON');
+$raw = json_encode($in['resume'],JSON_THROW_ON_ERROR);
+$replies['resume'] = westy_workflow_receive($db,$in['settings'],westy_workflow_request($raw,$fixtureTime),hash('sha256',$raw));
+$replies['grant create'] = westy_workflow_grant_action($db,1,1,$in['grant']);
+$fixtureTime += 60;
+$replies['grant cancel'] = westy_workflow_grant_action($db,1,1,array_replace($in['grant'],['action'=>'cancel']));
+echo json_encode($replies,JSON_THROW_ON_ERROR);
+PHP;
+    $snapshot = null;
+    try {
+        if ($login === null) {
+            $snapshot = tempnam(sys_get_temp_dir(),'westy-wire-');
+            if ($snapshot === false) throw new RuntimeException('Could not create SQLite fixture copy');
+            $pdo->prepare('VACUUM INTO ?')->execute([$snapshot]);
+            $login = ['dsn'=>'sqlite:'.$snapshot,'user'=>null,'pass'=>null];
+        }
+        $child = proc_open([PHP_BINARY,'-d','disable_functions=gmdate','-r',$code,__DIR__.'/../lib/westy_workflow_grants.php'],
+            [0=>['pipe','r'],1=>['pipe','w'],2=>STDERR],$pipes);
+        if (!is_resource($child)) throw new RuntimeException('Could not start dated workflow fixture');
+        fwrite($pipes[0],json_encode(compact('login','settings','resume','grant','at'),JSON_THROW_ON_ERROR));
+        fclose($pipes[0]);
+        $output = stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        ww_check(proc_close($child)===0,'dated workflow fixture completed');
+        return json_decode($output,true,32,JSON_THROW_ON_ERROR);
+    } finally {
+        if (is_string($snapshot)) unlink($snapshot);
+    }
+}
+
 /** The same receiver scenarios run against SQLite and the actual migrated MySQL tables. */
-function ww_prior_replies(PDO $pdo, array $settings, array $base, array $v2status): void {
+function ww_prior_replies(PDO $pdo, array $settings, array $base, array $v2status, ?array $login=null): void {
     // Fixed ticket IDs and a dated handoff keep these wire fixtures identical on either database.
     $claim = array_replace($base,['event_key'=>ww_key(40000),'workflow_key'=>ww_key(40001),'alert_key'=>'alert:40002']);
     $pdo->prepare("INSERT INTO tickets (id,tenant_id,client_id,subject,priority,status,channel,external_key,auto_close_eligible)
@@ -616,29 +659,36 @@ function ww_prior_replies(PDO $pdo, array $settings, array $base, array $v2statu
     $closed = ww_send($pdo,$settings,ww_close_request($claim,40003,time()));
     $status = ww_send($pdo,$settings,array_replace($claim,['action'=>'status','event_key'=>ww_key(40004)]));
     $at = strtotime('2026-10-01 12:00:00 UTC');
-    [$id,,$fresh] = ww_past_handoff($pdo,$base,$v2status,40100,$at-21600);
+    [,,$fresh] = ww_past_handoff($pdo,$base,$v2status,40100,$at-21600);
     $fresh['occurred_at'] = gmdate('Y-m-d\TH:i:s\Z',$at);
     $takeback = ww_takeback($fresh,2,40110,1,$at);
     $taken = ww_send_at($pdo,$settings,$takeback,$at);
     $status2 = ww_send_at($pdo,$settings,$fresh,$at);
     $resume = array_replace($fresh,['action'=>'resume','event_key'=>ww_key(40120),'expected_version'=>2,
         'grant_key'=>$takeback['grant_key'],'continuation_key'=>ww_key(40121),'summary'=>'Prior commands were not dispatched.']);
-    $raw = json_encode($resume,JSON_THROW_ON_ERROR);
-    $pdo->beginTransaction();
-    try {
-        $ticket = westy_workflow_row($pdo,'SELECT * FROM tickets WHERE tenant_id=? AND id=?',[1,$id]);
-        $run = westy_workflow_ticket($pdo,1,$id);
-        // The public v2 writer uses wall time. Call its normal transaction handler with a fixed receipt time.
-        $accepted = westy_workflow_resume($pdo,1,['client_id'=>1],$ticket,$run,westy_workflow_request($raw,$at),
-            hash('sha256',$raw),gmdate('Y-m-d H:i:s',$at));
-        $pdo->commit();
-    } catch (Throwable $error) {
-        $pdo->rollBack();
-        throw $error;
-    }
-    $replies = ['close_no_action'=>$closed,'takeback'=>$taken,'resume'=>$accepted,'v1 status'=>$status,'v2 status'=>$status2];
+    $replies = ['close_no_action'=>$closed,'takeback'=>$taken,'v1 status'=>$status,'v2 status'=>$status2];
+    $ticket = $pdo->prepare("INSERT INTO tickets(id,tenant_id,client_id,subject,priority,status,channel,external_key,auto_close_eligible)
+        VALUES(?,1,1,'Existing alert','normal','open','alert',?,1)");
+    $claim = array_replace($base,['event_key'=>ww_key(40200),'workflow_key'=>ww_key(40201),'alert_key'=>'alert:40202']);
+    $ticket->execute([4810,$claim['alert_key']]);
+    ww_send($pdo,$settings,$claim);
+    $replies['escalate'] = ww_send($pdo,$settings,array_replace($claim,['action'=>'escalate','event_key'=>ww_key(40203),'expected_version'=>1,'assignee_id'=>1]));
+    $grant = ['action'=>'create','ticket_id'=>4810,'workflow_key'=>$claim['workflow_key'],'expected_version'=>2,'grant_key'=>ww_key(40204)];
+    $replies += ww_dated_replies($pdo,$login,$settings,$resume,$grant,$at);
+
+    $claim = array_replace($base,['event_key'=>ww_key(40300),'workflow_key'=>ww_key(40301),'alert_key'=>'alert:40302']);
+    $ticket->execute([4811,$claim['alert_key']]);
+    ww_send($pdo,$settings,$claim);
+    $jobTime = gmdate('Y-m-d\TH:i:s\Z');
+    $replies['resolve'] = ww_send($pdo,$settings,array_replace($claim,['action'=>'resolve','event_key'=>ww_key(40303),'expected_version'=>1,
+        'verification_method'=>'agent_job_and_alert_recovery','evidence_sha256'=>str_repeat('a',64),'job_id'=>71,
+        'occurred_at'=>$jobTime,'job_completed_at'=>$jobTime,'alert_resolved_at'=>$jobTime]));
     // Captured by running this fixture on ec87fbc, before the self-recovery receiver was added.
     $expected = [
+        'escalate' => '{"ok":true,"action":"escalate","ticket_id":4810,"workflow_key":"00009d09-aaaa-4aaa-8aaa-aaaaaaaaaaaa","version":2,"state":"needs_human","ticket_url":"https://safeharbor.8westit.com/ticket.php?id=4810","receipt_id":"00009d0b-aaaa-4aaa-8aaa-aaaaaaaaaaaa","replayed":false,"event_key":"00009d0b-aaaa-4aaa-8aaa-aaaaaaaaaaaa","tenant_slug":"8west","customer_id":"00000064-aaaa-4aaa-8aaa-aaaaaaaaaaaa","alert_key":"alert:40202"}',
+        'resolve' => '{"ok":true,"action":"resolve","ticket_id":4811,"workflow_key":"00009d6d-aaaa-4aaa-8aaa-aaaaaaaaaaaa","version":2,"state":"resolved","ticket_url":"https://safeharbor.8westit.com/ticket.php?id=4811","receipt_id":"00009d6f-aaaa-4aaa-8aaa-aaaaaaaaaaaa","replayed":false,"event_key":"00009d6f-aaaa-4aaa-8aaa-aaaaaaaaaaaa","tenant_slug":"8west","customer_id":"00000064-aaaa-4aaa-8aaa-aaaaaaaaaaaa","alert_key":"alert:40302"}',
+        'grant create' => '{"ok":true,"action":"create","ticket_id":4810,"workflow_key":"00009d09-aaaa-4aaa-8aaa-aaaaaaaaaaaa","grant_key":"00009d0c-aaaa-4aaa-8aaa-aaaaaaaaaaaa","expected_version":2,"assignee_id":1,"grant_state":"pending","created_at":"2026-10-01T12:00:00Z","cancelled_at":null}',
+        'grant cancel' => '{"ok":true,"action":"cancel","ticket_id":4810,"workflow_key":"00009d09-aaaa-4aaa-8aaa-aaaaaaaaaaaa","grant_key":"00009d0c-aaaa-4aaa-8aaa-aaaaaaaaaaaa","expected_version":2,"assignee_id":1,"grant_state":"cancelled","created_at":"2026-10-01T12:00:00Z","cancelled_at":"2026-10-01T12:01:00Z"}',
         'close_no_action' => '{"ok":true,"action":"close_no_action","ticket_id":4800,"workflow_key":"00009c41-aaaa-4aaa-8aaa-aaaaaaaaaaaa","version":2,"state":"closed_no_action","ticket_url":"https://safeharbor.8westit.com/ticket.php?id=4800","receipt_id":"00009c43-aaaa-4aaa-8aaa-aaaaaaaaaaaa","replayed":false,"event_key":"00009c43-aaaa-4aaa-8aaa-aaaaaaaaaaaa","tenant_slug":"8west","customer_id":"00000064-aaaa-4aaa-8aaa-aaaaaaaaaaaa","alert_key":"alert:40002"}',
         'takeback' => '{"schema_version":2,"ok":true,"action":"takeback","ticket_id":4801,"workflow_key":"00009ca5-aaaa-4aaa-8aaa-aaaaaaaaaaaa","version":2,"state":"needs_human","ticket_url":"https://safeharbor.8westit.com/ticket.php?id=4801","receipt_id":null,"replayed":false,"event_key":"00009cae-aaaa-4aaa-8aaa-aaaaaaaaaaaa","tenant_slug":"8west","customer_id":"00000064-aaaa-4aaa-8aaa-aaaaaaaaaaaa","alert_key":"alert:40102","binding":{"client_id":1,"status":"active"},"ticket":{"client_id":1,"status":"open","assignee_id":1,"merged_into_id":null,"resolved_at":null},"pending_grant":{"grant_key":"00009caf-aaaa-4aaa-8aaa-aaaaaaaaaaaa","assignee_id":1,"expected_version":2,"created_at":"2026-10-01T12:00:00Z","issuer":"system"},"accepted_continuation":null}',
         'resume' => '{"schema_version":2,"ok":true,"action":"resume","ticket_id":4801,"workflow_key":"00009ca5-aaaa-4aaa-8aaa-aaaaaaaaaaaa","version":3,"state":"working","ticket_url":"https://safeharbor.8westit.com/ticket.php?id=4801","receipt_id":"00009cb8-aaaa-4aaa-8aaa-aaaaaaaaaaaa","replayed":false,"event_key":"00009cb8-aaaa-4aaa-8aaa-aaaaaaaaaaaa","tenant_slug":"8west","customer_id":"00000064-aaaa-4aaa-8aaa-aaaaaaaaaaaa","alert_key":"alert:40102","grant_key":"00009caf-aaaa-4aaa-8aaa-aaaaaaaaaaaa","continuation_key":"00009cb9-aaaa-4aaa-8aaa-aaaaaaaaaaaa","accepted_at":"2026-10-01T12:00:00Z","request_sha256":"5dc1fa061f726362bac1d6a0d054abbbfcb185f38d4c5403e51a7536c8538a96"}',
@@ -717,6 +767,19 @@ function ww_self_cases(PDO $pdo, array $settings, array $base, array $v2status):
         VALUES(4821,1,1,'Existing alert','normal','open','alert','alert:41010',1)");
     [$claim,$id] = ww_self_claim($pdo,$settings,$base,41010);
     $self = ww_self_request($claim,41012,time());
+    $before = ww_snapshot($pdo);
+    foreach ([null,0,2,3,4,'1'] as $version) {
+        $wrong = array_replace($self,['schema_version'=>$version]);
+        if ($version === null) unset($wrong['schema_version']);
+        ww_error(fn()=>westy_workflow_receive($pdo,$settings,$wrong,hash('sha256',json_encode($wrong))),
+            'invalid_action','direct self-recovery with missing or foreign schema '.json_encode($version));
+        ww_check(ww_snapshot($pdo)===$before,'wrong-version direct delivery writes nothing');
+    }
+    $badSummary = array_replace($self,['summary'=>"Invalid \x97 byte"]);
+    ww_error(fn()=>westy_workflow_receive($pdo,$settings,$badSummary,hash('sha256','direct invalid UTF-8')),
+        'invalid_request','direct delivery refuses invalid UTF-8 before storing a finding');
+    ww_check(ww_snapshot($pdo)===$before,'invalid UTF-8 leaves the ticket, finding and receipt untouched');
+    $self['summary'] = "  Recovered \u{2014} l\u{2019}alerte est r\u{00e9}solue.\n  ";
     // Reordered incoming members must not reorder the receipt.
     $self = array_reverse($self,true);
     $result = ww_self_send($pdo,$settings,$self);

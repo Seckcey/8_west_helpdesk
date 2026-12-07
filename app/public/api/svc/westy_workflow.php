@@ -13,6 +13,7 @@ try {
     $payload = westy_workflow_request($raw,
         requireCloseNoAction: static fn()=>westy_workflow_schema_ready(db(),'close_no_action'),
         requireCloseSelfRecovered: static fn()=>westy_workflow_schema_ready(db(),'close_self_recovered'));
+    if (($payload['action'] ?? null) === 'close_self_recovered') $payload['summary'] = utf8_clean($payload['summary']);
     $result = westy_workflow_receive(db(),$settings,$payload,hash('sha256',$raw));
     json_out($result);
 } catch (WestyWorkflowConflict $error) { json_out(['ok'=>false,'error'=>$error->getMessage()],409); }

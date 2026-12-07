@@ -9,7 +9,7 @@ if (!in_array($host,['127.0.0.1','localhost','::1'],true) || !ctype_digit($port)
     || preg_match('/\Asafeharbor_westy_test(?:_[a-z0-9_]+)?\z/D',$base)!==1 || strlen($base)>44) exit(2);
 $database=$base.'_'.bin2hex(random_bytes(6));
 $server=new PDO("mysql:host=$host;port=$port;charset=utf8mb4",getenv('SAFEHARBOR_WESTY_TEST_USER')?:'root',getenv('SAFEHARBOR_WESTY_TEST_PASS')?:'',[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_DEFAULT_FETCH_MODE=>PDO::FETCH_ASSOC,PDO::ATTR_EMULATE_PREPARES=>false]);
-function ww_sql(PDO $pdo,string $file): void {
+function ww_sql(PDO $pdo,string $file,?string $stopAfter=null,?string &$currentStatement=null): void {
     $delimiter=';';$buffer='';
     foreach (preg_split('/\R/',file_get_contents($file)) as $line) {
         if (preg_match('/^\s*DELIMITER\s+(\S+)\s*$/i',$line,$m)) { $delimiter=$m[1]; $buffer=''; continue; }
@@ -17,11 +17,14 @@ function ww_sql(PDO $pdo,string $file): void {
         $buffer.=$line."\n";
         if (str_ends_with(rtrim($buffer),$delimiter)) {
             $statement=trim(substr(rtrim($buffer),0,-strlen($delimiter)));
+            $currentStatement=$statement;
             if ($statement!=='') { $q=$pdo->query($statement); while ($q->nextRowset()) {} $q->closeCursor(); }
+            if ($statement===$stopAfter) return;
             $buffer='';
         }
     }
     if (trim($buffer)!=='') throw new RuntimeException('Unterminated SQL');
+    if ($stopAfter!==null) throw new RuntimeException('Migration did not reach the requested interruption point');
 }
 function ww_wait_for_race_locks(PDO $server, array $ids, ?string $table = null): void {
     $placeholders=implode(',',array_fill(0,count($ids),'?'));
@@ -359,6 +362,7 @@ function ww_self_guards(PDO $pdo, array $settings, array $base, array $run): voi
 $server->exec("CREATE DATABASE `$database` CHARACTER SET utf8mb4");
 $runtimeName = 'westy_rt_' . bin2hex(random_bytes(5));
 $runtimeCreated = false;
+$extraAccounts = [];
 try {
     $server->exec("USE `$database`"); $pdo=$server;
     if ($pdo->query('SELECT DATABASE()')->fetchColumn()!==$database) throw new RuntimeException('Wrong database');
@@ -593,17 +597,114 @@ try {
     ww_self_unavailable($runtime,$settings,$p);
     westy_workflow_schema_ready($runtime,'close_no_action');
     $selfMigration = __DIR__.'/../db/migrations/042_westy_close_self_recovered.sql';
+    // The pinned legacy resolve uses the separate 039 QA capability.
+    $pdo->exec("GRANT EXECUTE ON FUNCTION `$database`.westy_work_log_schema_health TO '$runtimeName'@'%'");
+    $createAccount = static function(string $user, string $host, string $pass) use ($pdo,&$extraAccounts): string {
+        $account = $pdo->quote($user).'@'.$pdo->quote($host);
+        $pdo->exec('CREATE USER '.$account.' IDENTIFIED BY '.$pdo->quote($pass));
+        $extraAccounts[] = $account;
+        return $account;
+    };
+    $connect = static fn(string $user,string $password): PDO => new PDO($login['dsn'],$user,$password,
+        [PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_DEFAULT_FETCH_MODE=>PDO::FETCH_ASSOC]);
+    $adminSession = static fn(): PDO => $connect(getenv('SAFEHARBOR_WESTY_TEST_USER')?:'root',getenv('SAFEHARBOR_WESTY_TEST_PASS')?:'');
+    $peerHost = $runtime->query("SELECT SUBSTRING_INDEX(USER(),'@',-1)")->fetchColumn();
+    ww_check(is_string($peerHost) && $peerHost!=='' && strpbrk($peerHost,'_%')===false,'second runtime host is an exact host as seen by MySQL');
+    $quotedUser = 'westy`rt_'.bin2hex(random_bytes(5));
+    $quotedPass = bin2hex(random_bytes(24));
+    $quotedAccount = $createAccount($quotedUser,$peerHost,$quotedPass);
+    $createAccount($quotedUser,'%',bin2hex(random_bytes(24))); // Same name, separate ungranted account.
+    $pdo->exec("GRANT SELECT ON `$database`.tenants TO $quotedAccount");
+    $anonymousHost = 'westy-'.bin2hex(random_bytes(5)).'.invalid';
+    $anonymous = $createAccount('',$anonymousHost,bin2hex(random_bytes(24)));
+    $pdo->exec("GRANT EXECUTE, ALTER ROUTINE ON FUNCTION `$database`.westy_close_no_action_schema_health TO $quotedAccount WITH GRANT OPTION");
+    $pdo->exec("GRANT EXECUTE ON FUNCTION `$database`.westy_close_no_action_schema_health TO $anonymous");
+    $quotedRuntime = $connect($quotedUser,$quotedPass);
+    ww_check($quotedRuntime->query('SELECT CURRENT_USER()')->fetchColumn()===$quotedUser.'@'.$peerHost,'second connection uses the exact quoted account and host');
+    $grantees = static function(string $routine) use ($pdo,$database): array {
+        $query = $pdo->prepare("SELECT User,Host FROM mysql.procs_priv WHERE Db=? AND Routine_type='FUNCTION'
+            AND Routine_name=? AND FIND_IN_SET('Execute',Proc_priv)>0 ORDER BY BINARY User,Host");
+        $query->execute([$database,$routine]);
+        return $query->fetchAll(PDO::FETCH_NUM);
+    };
+    $accounts = static function() use ($pdo,$quotedUser,$anonymousHost): array {
+        $query = $pdo->prepare("SELECT User,Host FROM mysql.user WHERE User=? OR (User='' AND Host=?) ORDER BY BINARY User,Host");
+        $query->execute([$quotedUser,$anonymousHost]);
+        return $query->fetchAll(PDO::FETCH_NUM);
+    };
+    $originalAccounts = $accounts();
+    $ddlUser = 'westy_ddl_'.bin2hex(random_bytes(5));
+    $ddlPass = bin2hex(random_bytes(24));
+    $ddlAccount = $createAccount($ddlUser,'%',$ddlPass);
+    $pdo->exec("GRANT ALL PRIVILEGES ON `$database`.* TO $ddlAccount");
+    $pdo->exec("GRANT SELECT ON mysql.procs_priv TO $ddlAccount");
+    $denied = static function(string ...$preflightStatements) use ($connect,$ddlUser,$ddlPass,$selfMigration,$pdo,$database,$grantees): void {
+        $routines = $pdo->prepare("SELECT routine_name,routine_definition FROM information_schema.routines WHERE routine_schema=?
+            AND routine_name IN ('westy_close_no_action_schema_health','westy_close_self_recovered_schema_health') ORDER BY routine_name");
+        $routines->execute([$database]);
+        $before = $routines->fetchAll();
+        $beforeOld = $grantees('westy_close_no_action_schema_health');
+        $beforeSelf = $grantees('westy_close_self_recovered_schema_health');
+        try {
+            ww_sql($connect($ddlUser,$ddlPass),$selfMigration,null,$statement);
+            throw new RuntimeException('042 accepted a migration account without GRANT OPTION');
+        } catch (PDOException $e) {
+            ww_check(in_array($statement,$preflightStatements,true) && in_array((int)$e->errorInfo[1],[1044,1142,1227,1370],true),
+                'expected grant preflight refused the account: '.$e->getMessage());
+        }
+        $routines->execute([$database]);
+        ww_check($routines->fetchAll()===$before && $grantees('westy_close_no_action_schema_health')===$beforeOld
+            && $grantees('westy_close_self_recovered_schema_health')===$beforeSelf,'grant refusal preserves both installed functions and their grants');
+    };
+    $denied('CALL westy_042_restore_execute(FALSE)');
+    // A grant option on the old function alone will disappear with that function.
+    $pdo->exec("GRANT EXECUTE ON FUNCTION `$database`.westy_close_no_action_schema_health TO $ddlAccount WITH GRANT OPTION");
+    // A protected original grantee may already require additional authority on the old routine.
+    $denied('CALL westy_042_restore_execute(FALSE)','EXECUTE westy_042_stmt');
+    $originalGrantees = $grantees('westy_close_no_action_schema_health');
+    westy_workflow_schema_ready($runtime,'close_no_action');
+    $beforeInterrupt = ww_snapshot($pdo);
+    $interrupted = $adminSession();
+    $interruptedId = (int)$interrupted->query('SELECT CONNECTION_ID()')->fetchColumn();
+    ww_sql($interrupted,$selfMigration,'DROP FUNCTION IF EXISTS westy_close_no_action_schema_health');
+    $interrupted = null; // Lose this session and every temporary table it owned.
+    $saved = $pdo->query('SELECT grantee_user,grantee_host FROM westy_042_execute_grantees ORDER BY BINARY grantee_user,grantee_host')->fetchAll(PDO::FETCH_NUM);
+    ww_check($grantees('westy_close_no_action_schema_health')===[] && $saved===$originalGrantees && ww_snapshot($pdo)===$beforeInterrupt,
+        'fresh connection sees all original grantees in durable storage after the grants were dropped');
     foreach (['apply','replay'] as $phase) {
         $before042 = ww_snapshot($pdo);
-        ww_sql($pdo,$selfMigration);
-        $health = $runtime->query('SELECT westy_close_no_action_schema_health(),westy_close_self_recovered_schema_health()')->fetch(PDO::FETCH_NUM);
-        ww_check(array_map('intval',$health)===[1,1] && ww_snapshot($pdo)===$before042,"042 $phase preserves existing rows and restores both runtime grants");
+        if ($phase==='replay') {
+            $late = $adminSession();
+            ww_sql($late,$selfMigration,'CALL westy_042_restore_execute(TRUE)');
+            $late = null;
+            $saved = $pdo->query('SELECT grantee_user,grantee_host FROM westy_042_execute_grantees ORDER BY BINARY grantee_user,grantee_host')->fetchAll(PDO::FETCH_NUM);
+            ww_check($saved===$originalGrantees,'disconnect after re-grant retains the entire capture until final cleanup');
+        }
+        $session = $adminSession();
+        ww_check((int)$session->query('SELECT CONNECTION_ID()')->fetchColumn()!==$interruptedId,"042 $phase gets a fresh session");
+        ww_sql($session,$selfMigration);
+        $session = null;
+        foreach ([$runtime,$quotedRuntime] as $account) {
+            $health = $account->query('SELECT westy_close_no_action_schema_health(),westy_close_self_recovered_schema_health()')->fetch(PDO::FETCH_NUM);
+            ww_check(array_map('intval',$health)===[1,1],"042 $phase runtime account can execute both health functions");
+        }
+        ww_check(ww_snapshot($pdo)===$before042 && $accounts()===$originalAccounts,"042 $phase preserves application rows and account identities");
+        foreach (['westy_close_no_action_schema_health','westy_close_self_recovered_schema_health'] as $routine) {
+            ww_check($grantees($routine)===$originalGrantees,"042 $phase carries precisely the original grantees to $routine");
+            $privs = $pdo->prepare("SELECT Proc_priv FROM mysql.procs_priv WHERE Db=? AND Routine_type='FUNCTION' AND Routine_name=? AND User=? AND Host=?");
+            $privs->execute([$database,$routine,$quotedUser,$peerHost]);
+            ww_check($privs->fetchColumn()==='Execute',"042 $phase carries only EXECUTE to the quoted account on $routine");
+        }
+        ww_check((int)$pdo->query("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='westy_042_execute_grantees'")->fetchColumn()===0
+            && (int)$pdo->query("SELECT COUNT(*) FROM information_schema.routines WHERE routine_schema=DATABASE() AND routine_name='westy_042_restore_execute'")->fetchColumn()===0,
+            "042 $phase removes the durable capture and helper");
         $enum = $runtime->query("SELECT column_type FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='westy_workflow_receipts' AND column_name='action'")->fetchColumn();
         ww_check($enum==="enum('claim','progress','escalate','resolve','resume','close_no_action')","042 $phase preserves the rollback receipt enum");
         westy_workflow_resume_schema_ready($runtime);
         if ($phase==='apply') {
-            ww_prior_replies($runtime,$settings,$p,$v2status);
+            ww_prior_replies($runtime,$settings,$p,$v2status,$login);
             $recovered = ww_self_cases($runtime,$settings,$p,$v2status);
+            $denied('CALL westy_042_restore_execute(FALSE)'); // Both health functions already exist on this attempt.
         } else {
             [$legacy] = ww_self_claim($runtime,$settings,$p,42200);
             ww_check(ww_send($runtime,$settings,ww_close_request($legacy,42202,time()))['state']==='closed_no_action','041 closure still accepted as runtime after replay');
@@ -659,5 +760,6 @@ try {
     if ($server->inTransaction()) $server->rollBack();
     if ($server->query('SELECT DATABASE()')->fetchColumn()!==$database) throw new RuntimeException('Cleanup scope changed');
     $server->exec("DROP DATABASE `$database`");
+    foreach ($extraAccounts as $account) $server->exec('DROP USER '.$account);
     if ($runtimeCreated) $server->exec("DROP USER '$runtimeName'@'%'");
 }

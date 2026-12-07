@@ -4,17 +4,73 @@ SET SESSION lock_wait_timeout=60;
 SET NAMES utf8mb4;
 SET time_zone = '+00:00';
 
--- DROP FUNCTION removes routine grants. Capture the accounts (including their exact hosts)
--- before any DDL removes either capability. A fresh install can have no routine grantees.
-CREATE TEMPORARY TABLE IF NOT EXISTS westy_042_execute_grantees (
+-- DROP FUNCTION commits and removes routine grants. Keep the union of all captures
+-- across connections until the final statement, including accounts already restored.
+CREATE TABLE IF NOT EXISTS westy_042_execute_grantees (
   grantee_user CHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
   grantee_host CHAR(255) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
   PRIMARY KEY (grantee_user,grantee_host)
-);
+) ENGINE=InnoDB;
 INSERT IGNORE INTO westy_042_execute_grantees (grantee_user,grantee_host)
   SELECT User,Host FROM mysql.procs_priv
   WHERE Db=DATABASE() AND Routine_name='westy_close_no_action_schema_health'
     AND Routine_type='FUNCTION' AND FIND_IN_SET('Execute',Proc_priv)>0;
+
+-- A disconnected attempt may have already dropped the old function. Supply a
+-- zero-health target for its grant preflight only when the function is absent.
+CREATE FUNCTION IF NOT EXISTS westy_close_no_action_schema_health() RETURNS TINYINT
+DETERMINISTIC NO SQL SQL SECURITY INVOKER RETURN 0;
+
+DELIMITER $$
+DROP PROCEDURE IF EXISTS westy_042_restore_execute$$
+CREATE PROCEDURE westy_042_restore_execute(IN restore_self_recovered BOOLEAN)
+SQL SECURITY INVOKER
+BEGIN
+  DECLARE account_user CHAR(32) CHARACTER SET utf8mb4;
+  DECLARE account_host CHAR(255) CHARACTER SET ascii;
+  DECLARE quoted_account TEXT;
+  DECLARE quoted_db TEXT;
+  SET quoted_db = CONCAT('`',REPLACE(DATABASE(),'`','``'),'`');
+  -- GRANT commits implicitly. Consume only a session copy of the durable capture.
+  DROP TEMPORARY TABLE IF EXISTS westy_042_pending_grantees;
+  CREATE TEMPORARY TABLE westy_042_pending_grantees LIKE westy_042_execute_grantees;
+  INSERT INTO westy_042_pending_grantees (grantee_user,grantee_host)
+    SELECT grantee_user,grantee_host FROM westy_042_execute_grantees;
+  WHILE EXISTS (SELECT 1 FROM westy_042_pending_grantees) DO
+    SELECT grantee_user,grantee_host INTO account_user,account_host FROM westy_042_pending_grantees
+      ORDER BY grantee_user,grantee_host LIMIT 1;
+    SET quoted_account = CONCAT(
+      IF(account_user='',CHAR(39,39),CONCAT('`',REPLACE(account_user,'`','``'),'`')), '@',
+      IF(account_host='',CHAR(39,39),CONCAT('`',REPLACE(account_host,'`','``'),'`')));
+    SET @westy_042_grant = CONCAT('GRANT EXECUTE ON FUNCTION ',quoted_db,'.westy_close_no_action_schema_health TO ',quoted_account);
+    PREPARE westy_042_stmt FROM @westy_042_grant;
+    EXECUTE westy_042_stmt;
+    DEALLOCATE PREPARE westy_042_stmt;
+    IF restore_self_recovered THEN
+      SET @westy_042_grant = CONCAT('GRANT EXECUTE ON FUNCTION ',quoted_db,'.westy_close_self_recovered_schema_health TO ',quoted_account);
+      PREPARE westy_042_stmt FROM @westy_042_grant;
+      EXECUTE westy_042_stmt;
+      DEALLOCATE PREPARE westy_042_stmt;
+    END IF;
+    DELETE FROM westy_042_pending_grantees WHERE grantee_user=BINARY account_user AND grantee_host=account_host;
+    IF ROW_COUNT() <> 1 THEN
+      SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '042 expected to consume exactly one pending grantee';
+    END IF;
+  END WHILE;
+  DROP TEMPORARY TABLE westy_042_pending_grantees;
+END$$
+DELIMITER ;
+-- Prove grant authority against every captured account while the old grants are intact.
+CALL westy_042_restore_execute(FALSE);
+
+-- A grant option scoped to the old function disappears on DROP. Prove the
+-- invoker can grant on a freshly created routine as well. It can already call
+-- this helper; its explicit EXECUTE is removed when the helper is dropped.
+SET @westy_042_ddl = IF(EXISTS (SELECT 1 FROM westy_042_execute_grantees),
+  'GRANT EXECUTE ON PROCEDURE westy_042_restore_execute TO CURRENT_USER()', 'DO 0');
+PREPARE westy_042_stmt FROM @westy_042_ddl;
+EXECUTE westy_042_stmt;
+DEALLOCATE PREPARE westy_042_stmt;
 
 DROP FUNCTION IF EXISTS westy_close_self_recovered_schema_health;
 DROP FUNCTION IF EXISTS westy_close_no_action_schema_health;
@@ -150,32 +206,7 @@ BEGIN
       AND action_statement LIKE '%closed_self_recovered%') = 5;
 END$$
 
-DROP PROCEDURE IF EXISTS westy_042_restore_execute$$
-CREATE PROCEDURE westy_042_restore_execute()
-SQL SECURITY INVOKER
-BEGIN
-  DECLARE account_user CHAR(32) CHARACTER SET utf8mb4;
-  DECLARE account_host CHAR(255) CHARACTER SET ascii;
-  DECLARE quoted_account TEXT;
-  DECLARE quoted_db TEXT;
-  SET quoted_db = CONCAT('`',REPLACE(DATABASE(),'`','``'),'`');
-  -- GRANT commits implicitly. Consume one captured row after both grants succeed.
-  WHILE EXISTS (SELECT 1 FROM westy_042_execute_grantees) DO
-    SELECT grantee_user,grantee_host INTO account_user,account_host FROM westy_042_execute_grantees
-      ORDER BY grantee_user,grantee_host LIMIT 1;
-    SET quoted_account = CONCAT('`',REPLACE(account_user,'`','``'),'`@`',REPLACE(account_host,'`','``'),'`');
-    SET @westy_042_grant = CONCAT('GRANT EXECUTE ON FUNCTION ',quoted_db,'.westy_close_no_action_schema_health TO ',quoted_account);
-    PREPARE westy_042_stmt FROM @westy_042_grant;
-    EXECUTE westy_042_stmt;
-    DEALLOCATE PREPARE westy_042_stmt;
-    SET @westy_042_grant = CONCAT('GRANT EXECUTE ON FUNCTION ',quoted_db,'.westy_close_self_recovered_schema_health TO ',quoted_account);
-    PREPARE westy_042_stmt FROM @westy_042_grant;
-    EXECUTE westy_042_stmt;
-    DEALLOCATE PREPARE westy_042_stmt;
-    DELETE FROM westy_042_execute_grantees WHERE grantee_user=BINARY account_user AND grantee_host=account_host;
-  END WHILE;
-END$$
 DELIMITER ;
-CALL westy_042_restore_execute();
+CALL westy_042_restore_execute(TRUE);
 DROP PROCEDURE westy_042_restore_execute;
-DROP TEMPORARY TABLE westy_042_execute_grantees;
+DROP TABLE westy_042_execute_grantees;

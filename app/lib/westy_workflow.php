@@ -241,7 +241,7 @@ function westy_workflow_close_self_recovered(PDO $pdo, int $tenantId, array $bin
     }
     if ((int)$run['version'] !== $p['expected_version']) throw new WestyWorkflowConflict('version_conflict');
 
-    $summary = function_exists('utf8_clean') ? utf8_clean($p['summary']) : $p['summary'];
+    $summary = $p['summary'];
     $pdo->prepare("UPDATE tickets SET status='resolved',resolved_at=?,auto_close_eligible=0 WHERE tenant_id=? AND id=?")
         ->execute([$now,$tenantId,$ticketId]);
     // Closing the ticket fired takeover. Set the final state from the version we locked.
@@ -263,6 +263,8 @@ function westy_workflow_close_self_recovered(PDO $pdo, int $tenantId, array $bin
 /** One local transaction; zero network, mail, AI, financial, or endpoint calls. */
 function westy_workflow_receive(PDO $pdo, array $settings, array $p, string $requestHash, ?int $clock = null): array
 {
+    $self = ($p['action'] ?? null) === 'close_self_recovered';
+    if ($self && ($p['schema_version'] ?? null) !== 1) throw new InvalidArgumentException('invalid_action');
     if (($p['schema_version'] ?? null) === 4) {
         require_once __DIR__ . '/westy_work_log.php';
         return westy_workflow_v4_receive($pdo, $settings, $p, $requestHash);
@@ -273,12 +275,14 @@ function westy_workflow_receive(PDO $pdo, array $settings, array $p, string $req
     }
     $settings = westy_workflow_settings($settings);
     westy_workflow_schema_ready($pdo, $p['action']);
+    if ($self && (!is_string($p['summary'] ?? null) || !mb_check_encoding($p['summary'],'UTF-8'))) {
+        throw new InvalidArgumentException('invalid_request');
+    }
     if (($p['schema_version'] ?? null) === 2) {
         require_once __DIR__ . '/westy_workflow_grants.php';
         westy_workflow_resume_schema_ready($pdo);
     }
     $takeback = ($p['schema_version'] ?? null) === 2 && $p['action'] === 'takeback';
-    $self = ($p['schema_version'] ?? null) === 1 && $p['action'] === 'close_self_recovered';
     $managed = !in_array($p['tenant_slug'], ['8west', 'internal'], true);
     if ($managed && ($settings['managed_providers_enabled'] ?? false) !== true) throw new RuntimeException('unauthorized');
     if ($pdo->inTransaction()) throw new RuntimeException('transaction_ownership_required');
