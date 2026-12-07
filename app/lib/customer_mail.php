@@ -110,13 +110,14 @@ function customer_mail_received_body(
     return implode("\n", $lines);
 }
 
-/** "Maya from Harbor IT replied." Sent when a technician answers a request that has an email contact. */
+/** "Maya from Harbor IT replied." The portal requester can open their own request. */
 function customer_mail_reply_body(
     string $authorName,
     string $subject,
     string $replyBody,
     string $businessName,
     ?string $portalLink,
+    bool $isPortalRequester = false,
 ): string {
     $first = customer_mail_first_name($authorName);
     $who = $first === '' ? 'The support team' : $first . ' from ' . ($businessName === '' ? 'the support team' : $businessName);
@@ -128,7 +129,9 @@ function customer_mail_reply_body(
         'To answer, reply to this email.',
     ];
     if ($portalLink !== null) {
-        $lines[] = 'Owners and admins of your business can also open this request in the support portal:';
+        $lines[] = $isPortalRequester
+            ? 'You can also open this request in the support portal:'
+            : 'Owners and admins of your business can also open this request in the support portal:';
         $lines[] = $portalLink;
     }
     array_push($lines, '', customer_mail_signature($businessName));

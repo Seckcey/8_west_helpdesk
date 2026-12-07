@@ -496,9 +496,22 @@ such as "today at 9:22 AM" in the viewer's own time zone; it no longer shows the
 name, version or minutes. The three customer emails (received, answered, resolved) are reworded in
 `lib/customer_mail.php` and carry a link to the request only when the portal is on and that client has
 an active portal binding; the sentence says owners and admins can use it, because only they can open an
-emailed request in the portal. No rule about who is emailed, or when, changed: a request opened in the
-portal still has no email contact (`portal_create_ticket()` stores `contact_id` NULL), so its replies
-and its resolution are seen in the portal only and it gets no survey. No SQL or auth change.
+emailed request in the portal. That wording change kept the existing delivery rules.
+
+**Staff replies to portal requesters (release pending).** With the requester v2 migration and
+code installed, `portal.requester_reply_email` defaults to `true`. For a new portal request
+with a verified, mailable address, a staff reply goes to the requester while the ticket
+belongs to its original client, that binding is active and the ticket has no mailable contact. Setting the switch to
+`false` stops requester mail. Contacts still receive replies and new requests still store
+the verified address. Existing requester rows keep NULL. Only contacts receive resolution
+emails and surveys. Requester addresses over the queue's 190-byte limit are stored as NULL on new requests and skipped on delivery.
+To keep the “reply to this email” promise that `cron/graph_poll.php` and `cron/imap_poll.php` honor today, fix `cron/support_mail_poll.php` (it holds a non-contact requester's answer as `held:thread-sender-mismatch`) or turn `portal.requester_reply_email` off before scheduling that scoped poll.
+Check the effective switch on the server with this command.
+
+```bash
+cd /srv/8west/apps/safeharbor/current
+sudo -u eightwest-safeharbor php -r 'require "lib/bootstrap.php"; echo cfg("portal.requester_reply_email", true) === true ? "on\n" : "off\n";'
+```
 
 **Adding a computer as three steps (draft, not live).** Your devices shows Add a computer as confirm,
 install and wait, with one filled button; the consent form, its fields and every device-service call are

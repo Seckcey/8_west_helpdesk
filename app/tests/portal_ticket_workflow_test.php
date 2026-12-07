@@ -91,7 +91,7 @@ $schema = [
 foreach ($schema as $statement) $pdo->exec($statement);
 $pdo->sqliteCreateFunction('westy_work_log_schema_health', static fn(): int => 1, 0);
 $pdo->sqliteCreateFunction('customer_summary_schema_health', static fn(): int => 1, 0);
-$pdo->exec('CREATE TABLE portal_ticket_requesters (ticket_id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, client_id INTEGER NOT NULL, subject TEXT NOT NULL, identity_tenant_slug TEXT NOT NULL)');
+$pdo->exec('CREATE TABLE portal_ticket_requesters (ticket_id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, client_id INTEGER NOT NULL, subject TEXT NOT NULL, identity_tenant_slug TEXT NOT NULL, requester_email TEXT NULL)');
 $pdo->exec("INSERT INTO tenants (id,name) VALUES (1,'Provider One'),(2,'Provider Two')");
 $pdo->exec("INSERT INTO clients (id,tenant_id,name,sla_tier) VALUES
     (11,1,'Acme Company','standard'),
@@ -118,7 +118,11 @@ portal_workflow_expect('viewer cannot bypass the controller to open a ticket', P
 
 $ticketId = portal_create_ticket(
     $pdo, 1, 11, 'client_staff', 'Customer One', 'Printer is offline', 'high', "Front desk cannot print.\r\nPlease help.",
-    portal_requester_test_identity(1, 11, 'client_staff'));
+    portal_requester_test_identity(1, 11, 'client_staff') + ['email' => '  someone@example.test  ']);
+$storedEmail = $pdo->prepare('SELECT requester_email FROM portal_ticket_requesters WHERE ticket_id=? AND tenant_id=1 AND client_id=11');
+$storedEmail->execute([$ticketId]);
+portal_workflow_check('customer request keeps the trimmed requester address', $storedEmail->fetchColumn() === 'someone@example.test');
+$storedEmail->closeCursor();
 $ticket = $pdo->query("SELECT * FROM tickets WHERE id={$ticketId}")->fetch();
 portal_workflow_check('customer request creates one open portal ticket inside the exact boundary',
     is_array($ticket)

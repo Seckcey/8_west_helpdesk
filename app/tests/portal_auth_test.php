@@ -105,6 +105,19 @@ portal_auth_check('vendored oidc_v1 treats passkey as known MFA evidence',
     in_array('passkey', \EightWest\Id\KNOWN_AMR, true)
     && in_array('passkey', \EightWest\Id\MFA_METHODS, true));
 
+$privateMessage = 'Private sign-in details for customer@example.test';
+foreach (['entitlement_missing', 'role_unavailable', 'no_customer_access', 'no_binding',
+          'binding_changed', 'access_unavailable', 'selection_invalid'] as $reason) {
+    portal_auth_check("local refusal reports only {$reason}",
+        portal_callback_failure_reason(new PortalAuthenticationRejectedException($privateMessage, $reason)) === $reason);
+}
+portal_auth_check('local refusal without a reason uses the policy fallback',
+    portal_callback_failure_reason(new PortalAuthenticationRejectedException($privateMessage)) === 'local_policy_rejected');
+foreach (['','No_Binding', "no_binding\n", str_repeat('a', 41), $privateMessage] as $invalidReason) {
+    portal_auth_check('malformed reason never exposes private sign-in details',
+        portal_callback_failure_reason(new PortalAuthenticationRejectedException($privateMessage, $invalidReason)) === 'local_policy_rejected');
+}
+
 $PORTAL_TEST_CONFIG['portal']['required_product'] = 'milepost';
 portal_auth_expect('different product cannot weaken the entitlement gate',
     PortalAuthConfigurationException::class, fn() => portal_oidc_config());

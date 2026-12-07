@@ -53,7 +53,7 @@ ticket next time it fires.
 | Work log history | Any step recorded by staff or received from Milepost keeps its ticket |
 | Westy email history | `westy_email_drafts` rows are immutable |
 | Westy mailbox history | `westy_mail_conversations` rows are immutable |
-| Customer-portal requester record | `portal_ticket_requesters` rows are immutable |
+| Customer-portal requester record | `portal_ticket_requesters` rows are immutable, including the nullable `requester_email` captured when the request is opened |
 | Customer-portal Westy receipt | sent `portal_westy_drafts` receipts are immutable |
 | An attachment is linked to another ticket | its message cannot go while another ticket's attachment row points at it |
 | Has attachments / Has a satisfaction survey (database permission not granted yet) | the runtime account lacks DELETE on `attachments` or `csat` (see Grants) |

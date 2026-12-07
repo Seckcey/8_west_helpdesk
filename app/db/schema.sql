@@ -8150,7 +8150,7 @@ INSERT INTO portal_feedback_schema_assert(ok) SELECT IF(
 DROP TEMPORARY TABLE portal_feedback_schema_assert;
 
 
--- Immutable portal requester attribution (portal_ticket_requesters_v1.sql).
+-- Immutable portal requester attribution (portal_ticket_requesters_v1.sql and v2.sql).
 -- Additive; no historical requester inference. Apply only through the approved
 -- protected deploy --migrate procedure with customer portal traffic held.
 CREATE TABLE IF NOT EXISTS portal_ticket_requesters (
@@ -8159,6 +8159,7 @@ CREATE TABLE IF NOT EXISTS portal_ticket_requesters (
   client_id INT UNSIGNED NOT NULL,
   subject VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   identity_tenant_slug VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  requester_email VARCHAR(320) CHARACTER SET utf8mb4 NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (ticket_id),
   KEY ix_portal_requester (tenant_id, client_id, subject, identity_tenant_slug),
@@ -8170,7 +8171,9 @@ CREATE TABLE IF NOT EXISTS portal_ticket_requesters (
 
 -- Refuse an incompatible existing table before replacing any immutable guards.
 SET @portal_requester_shape_ok = (
-  SELECT COUNT(*) = 6 AND SUM(is_nullable = 'NO') = 6
+  SELECT COUNT(*) = 7 AND SUM(is_nullable = 'NO') = 6
+    AND SUM(column_name = 'requester_email' AND column_type = 'varchar(320)'
+      AND character_set_name = 'utf8mb4' AND is_nullable = 'YES') = 1
     AND SUM(column_name = 'ticket_id' AND column_type = 'int unsigned' AND column_key = 'PRI') = 1
     AND SUM(column_name = 'tenant_id' AND column_type = 'int unsigned') = 1
     AND SUM(column_name = 'client_id' AND column_type = 'int unsigned') = 1

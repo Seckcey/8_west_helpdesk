@@ -10,6 +10,7 @@ require_once __DIR__ . '/../lib/client_operational_context.php';
 require_once __DIR__ . '/../lib/suite_preferences.php';
 require_once __DIR__ . '/../lib/settings_context.php';
 require_once __DIR__ . '/../lib/westy.php';
+require_once __DIR__ . '/../lib/utf8.php';
 
 final class SavedReplyRedirect extends RuntimeException {}
 final class SavedReplyCsrf extends RuntimeException {}
@@ -40,7 +41,6 @@ function reply_lift(string $source, string $name): string
     return substr($source, $at, $i - $at + 1);
 }
 $render = (string)file_get_contents(__DIR__ . '/../lib/render.php');
-eval(reply_lift((string)file_get_contents(__DIR__ . '/../lib/bootstrap.php'), 'utf8_clean'));
 $chrome = '';
 foreach (['suite_chrome_drawer', 'suite_chrome_account_menu', 'page_top', 'page_bottom'] as $function) $chrome .= reply_lift($render, $function) . "\n";
 foreach (['suite_apps.php', 'service_goal_policy_admin.php', 'ticket_queue.php'] as $library) {

@@ -3,6 +3,7 @@ declare(strict_types=1);
 require_once __DIR__.'/../../lib/bootstrap.php';
 require_once __DIR__.'/../../lib/portal_auth.php';
 require_once __DIR__.'/../../lib/portal_westy.php';
+require_once __DIR__.'/../../lib/portal_westy_refusal_log.php';
 
 enforce_https();
 header('Cache-Control: no-store, private');
@@ -19,8 +20,8 @@ $emit=static function(string $event,array $data):void{
     flush();
 };
 $fail=static function(string $reason,int $status)use(&$streaming,$emit,$method):never{
-    // A refused send names its reason code for the operator; never the message or identity.
-    if($method==='POST')error_log('[safeharbor-portal-westy] refused reason='.$reason.' status='.$status.($streaming?' stream=1':''));
+    $line=portal_westy_refusal_log_line($method,$reason,$status,$streaming);
+    if($line!==null)error_log($line);
     if($streaming){$emit('error',['reason'=>$reason]);exit;}
     json_out(['ok'=>false,'reason'=>$reason],$status);
 };

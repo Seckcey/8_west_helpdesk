@@ -2082,7 +2082,9 @@ if (!SERVE_MODE) test('startup metadata bypasses slow history, releases the sess
   const scratch=await mkdtemp(path.join(tmpdir(),'westy-metadata-'));
   try{
     await mkdir(path.join(scratch,'app/public/portal'),{recursive:true});await mkdir(path.join(scratch,'app/lib'),{recursive:true});
-    await writeFile(path.join(scratch,'app/public/portal/westy.php'),await readFile(path.join(ROOT,'app/public/portal/westy.php')));
+    for (const file of ['app/public/portal/westy.php', 'app/lib/portal_westy_refusal_log.php']) {
+      await copyFile(path.join(ROOT, file), path.join(scratch, file));
+    }
     await writeFile(path.join(scratch,'app/lib/portal_auth.php'),'<?php');await writeFile(path.join(scratch,'app/lib/portal_westy.php'),'<?php');
     await writeFile(path.join(scratch,'app/lib/bootstrap.php'),String.raw`<?php
       session_save_path(dirname(__DIR__,2));session_id('metadata-fixture');session_start();

@@ -425,9 +425,14 @@ function mail_subject(string $subject): string
     return preg_match('/[^\x20-\x7E]/', $subject) ? mb_encode_mimeheader($subject, 'UTF-8') : $subject;
 }
 
-/** Convenience: standard reply notification to a ticket's contact. */
-function mail_notify_reply(array $ticket, string $contactEmail, string $authorName, string $replyBody): void
-{
+/** Queue the staff reply for the contact or portal requester selected by the caller. */
+function mail_notify_reply(
+    array $ticket,
+    string $contactEmail,
+    string $authorName,
+    string $replyBody,
+    bool $isPortalRequester = false,
+): void {
     // Never email machine senders (loop protection — see intake_is_auto_mail)
     if (preg_match('/^(mailer-daemon|postmaster|no-?reply|donotreply|bounce[s]?|autoreply)@/i', $contactEmail)) return;
     $subject = '[#' . (int)$ticket['id'] . '] ' . $ticket['subject'];
@@ -438,6 +443,7 @@ function mail_notify_reply(array $ticket, string $contactEmail, string $authorNa
         $replyBody,
         customer_mail_business_name($tenantId),
         customer_mail_portal_link($tenantId, (int)($ticket['client_id'] ?? 0), (int)$ticket['id']),
+        $isPortalRequester,
     );
     mail_queue($contactEmail, $subject, $body, (int)$ticket['id']);
 }

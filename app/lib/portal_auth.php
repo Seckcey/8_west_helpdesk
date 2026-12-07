@@ -135,6 +135,10 @@ final class PortalIdentityUnavailableException extends PortalAuthException
 
 final class PortalAuthenticationRejectedException extends PortalAuthException
 {
+    public function __construct(string $message, public readonly string $reason = 'local_policy_rejected')
+    {
+        parent::__construct($message);
+    }
 }
 
 function portal_enabled(): bool
@@ -278,18 +282,18 @@ function portal_role_allowed(string $role): bool
 function portal_establish_identity(PDO $pdo, EightWestIdentity $identity, ?int $now = null, string $destination='/portal/', ?callable $accessTransport=null): array
 {
     if (! in_array(PORTAL_REQUIRED_PRODUCT, $identity->products, true)) {
-        throw new PortalAuthenticationRejectedException('The Safeharbor entitlement is required.');
+        throw new PortalAuthenticationRejectedException('The Safeharbor entitlement is required.', 'entitlement_missing');
     }
     if (!portal_role_allowed($identity->role)) {
-        if(!array_key_exists($identity->role,EightWest\Id\KNOWN_ROLES))throw new PortalAuthenticationRejectedException('Identity role is unavailable.');
+        if(!array_key_exists($identity->role,EightWest\Id\KNOWN_ROLES))throw new PortalAuthenticationRejectedException('Identity role is unavailable.', 'role_unavailable');
         portal_session_start();
         $issuedAt=$now??time();
         $principal=['subject'=>$identity->subject,'session_version'=>$identity->sessionVersion,
-            'identity_tenant_slug'=>$identity->tenant,'role'=>$identity->role,'display_name'=>$identity->name,
+            'identity_tenant_slug'=>$identity->tenant,'role'=>$identity->role,...portal_requester_profile($identity),
             'theme'=>$identity->theme,'preferences'=>$identity->preferences,
             'issued_at'=>$issuedAt,'expires_at'=>$issuedAt+(int)portal_oidc_config()['session_lifetime_seconds']];
         $choices=portal_access_choices($pdo,$principal,$accessTransport);
-        if(!$choices)throw new PortalAuthenticationRejectedException('No customer access has been assigned to this account.');
+        if(!$choices)throw new PortalAuthenticationRejectedException('No customer access has been assigned to this account.', 'no_customer_access');
         if(count($choices)===1)return portal_access_select($pdo,$principal,$choices[0]['access']['access']['reference'],$choices[0]['access']['access']['generation'],$accessTransport);
         if(!session_regenerate_id(true))throw new PortalAuthException('The customer session could not be rotated.');
         unset($_SESSION[PORTAL_SESSION_KEY],$_SESSION['desktop_companion_session']);
@@ -300,7 +304,7 @@ function portal_establish_identity(PDO $pdo, EightWestIdentity $identity, ?int $
     $slug = portal_identity_tenant_slug($identity->tenant);
     $binding = portal_active_binding_by_identity($pdo, $slug);
     if ($binding === null) {
-        throw new PortalAuthenticationRejectedException('No active customer portal binding exists for this identity tenant.');
+        throw new PortalAuthenticationRejectedException('No active customer portal binding exists for this identity tenant.', 'no_binding');
     }
 
     $binding = portal_active_binding_recheck(
@@ -311,7 +315,7 @@ function portal_establish_identity(PDO $pdo, EightWestIdentity $identity, ?int $
         (int)$binding['client_id'],
     );
     if ($binding === null) {
-        throw new PortalAuthenticationRejectedException('The customer portal binding changed during sign-in.');
+        throw new PortalAuthenticationRejectedException('The customer portal binding changed during sign-in.', 'binding_changed');
     }
 
     portal_session_start();
@@ -325,7 +329,7 @@ function portal_establish_identity(PDO $pdo, EightWestIdentity $identity, ?int $
         'session_version' => $identity->sessionVersion,
         'identity_tenant_slug' => $slug,
         'role' => $identity->role,
-        'display_name' => $identity->name,
+        ...portal_requester_profile($identity),
         'theme' => $identity->theme,
         'preferences' => $identity->preferences,
         'binding_id' => (int)$binding['id'],
@@ -625,7 +629,9 @@ function portal_peek_signed_in(): bool
 function portal_callback_failure_reason(Throwable $error): string
 {
     if ($error instanceof EightWestIdPolicyException) return $error->reason();
-    if ($error instanceof PortalAuthenticationRejectedException) return 'local_policy_rejected';
+    if ($error instanceof PortalAuthenticationRejectedException) {
+        return preg_match('/\A[a-z_]{1,40}\z/', $error->reason) === 1 ? $error->reason : 'local_policy_rejected';
+    }
     if ($error instanceof EightWestIdException) return 'oidc_protocol_rejected';
     if ($error instanceof PortalDataException) return 'binding_rejected';
     return 'unexpected_callback_failure';
