@@ -57,6 +57,7 @@ signature only. Never reuse an event key for changed facts.
 | `escalate` | Current version | Stop automation, reopen for triage and optionally assign an exact active Safeharbor technician in the same tenant. |
 | `resolve` | Current version | Close only a still-owned ticket after independent job and alert-recovery evidence passes. |
 | `close_no_action` | Current version | Close a still-owned ticket after a reviewed read-only job finds that the alert is normal for this computer. The Milepost alert can remain open. Requires migration 041. |
+| `close_self_recovered` | Current version | Close an untouched ticket when the original alert cleared before Westy ran a repair. Requires migration 042. |
 | `status` | Ignored | Return the current state without changing versions or writing a receipt. |
 
 Every operation includes the stable workflow UUID, customer UUID, provider
@@ -75,7 +76,14 @@ lowercase hex characters covering the check's closed result line and job facts.
 after workflow start and between `occurred_at - 3600 seconds` and `occurred_at`,
 inclusive. Both `alert_resolved_at` and `assignee_id` are present and null.
 
-Both closure actions lock and check the same tenant, customer, original alert,
+For `close_self_recovered`, send the same 16 v1 fields, with a positive integer
+`expected_version`, a nonblank UTF-8 `summary` of up to 2,000 characters,
+`verification_method=alert_self_recovery` and a 64-character lowercase hexadecimal
+`evidence_sha256`. Send `job_id`, `job_completed_at` and `assignee_id` as JSON null.
+The original alert's `alert_resolved_at` must be between 900 and 86,400 seconds
+before `occurred_at`, inclusive. Both timestamps are exact UTC seconds.
+
+All three closure actions lock and check the same tenant, customer, original alert,
 workflow and version. The workflow must be `working` and its ticket must be
 unassigned, unmerged and `in_progress`. A successful read-only closure
 increments the version once, stores the job and digest, sets the workflow's
@@ -91,6 +99,19 @@ This closure creates no QA requirement, billing outbox row or draft invoice line
 The billing worker excludes it from approved-time handoffs, included services,
 AI fees and QA timeout release. Reports count it as a ticket closed by Westy.
 
+Self-recovery also requires an operational customer, an unresolved ticket and
+the original claim receipt. Since Safeharbor received that claim, a staff or
+customer message, a note, a human change of assignee or status, or a ticket
+merged into this one prevents closure. Any existing time entry prevents it.
+Westy's own escalation, system messages and a completed return to Westy preserve eligibility.
+On acceptance, Safeharbor resolves the ticket, clears `auto_close_eligible`,
+records the alert time and digest, and appends `Westy close_self_recovered: <summary>`
+as a system message. The workflow advances one version to `closed_self_recovered`.
+The closed ticket and workflow share a UTC closure time. Staff see **Alert
+recovered by itself** and can open **Self-recovery evidence** to see the recovery time.
+This outcome counts as closed by Westy and carries no repair charge, time entry or QA review.
+Later staff notes or reopening preserve the workflow's final state and version.
+
 **The signed controller is the evidence authority.** Milepost must construct
 these facts by checking its own persisted successful job, endpoint and alert
 lineage and later agent telemetry. A model sentence, zero exit code alone,
@@ -103,7 +124,7 @@ The response includes `ok`, `action`, `ticket_id`, `workflow_key`, `version`,
 `state`, `ticket_url`, `receipt_id`, `replayed`, plus echoed `event_key`,
 `tenant_slug`, `customer_id`, and `alert_key`. Write receipt IDs are their stable
 event UUID; status has a null receipt ID. States are `working`, `needs_human`,
-`resolved`, `closed_no_action`, and `human_owned`. A replay returns the original immutable result,
+`resolved`, `closed_no_action`, `closed_self_recovered`, and `human_owned`. A replay returns the original immutable result,
 which is historical evidence. **Read fresh status before the next command**;
 an old successful claim receipt does not mean the ticket is still owned.
 
@@ -113,12 +134,37 @@ server. Stop on ownership conflict. Resolve an ambiguous response through a
 fresh status request or exact frozen replay; never issue a second event key to
 conceal an uncertain first result.
 
-For this action an older receiver, or one missing the 041 capability, returns
+For `close_no_action` an older receiver, or one missing the 041 capability, returns
 HTTP 422 with `error=invalid_action`. After a definite refusal Milepost drops
 that pending event and sends its normal `escalate` once with its fixed summary.
 It never retries `close_no_action` for that case. A lost response uses exact
 replay. Milepost accepts `closed_no_action` as a terminal write receipt only for
 `close_no_action` and attaches no repair QA, billable service or service reference.
+
+For `close_self_recovered`, the accepted v1 receipt has the same field order, with
+`receipt_id` equal to `event_key`. Here is the exact body for the synthetic ticket 4821.
+
+```json
+{"ok":true,"action":"close_self_recovered","ticket_id":4821,"workflow_key":"0000a033-aaaa-4aaa-8aaa-aaaaaaaaaaaa","version":2,"state":"closed_self_recovered","ticket_url":"https://safeharbor.8westit.com/ticket.php?id=4821","receipt_id":"0000a034-aaaa-4aaa-8aaa-aaaaaaaaaaaa","replayed":false,"event_key":"0000a034-aaaa-4aaa-8aaa-aaaaaaaaaaaa","tenant_slug":"8west","customer_id":"00000064-aaaa-4aaa-8aaa-aaaaaaaaaaaa","alert_key":"alert:41010"}
+```
+
+An exact replay returns the stored facts with `replayed=true`. A new v1 or v2
+`status` reports `closed_self_recovered`. The v2 reply has `pending_grant=null`.
+The immutable receipt uses the existing `close_no_action` database action so
+earlier receivers can recognize a final closure. Its response JSON records the wire action.
+
+| HTTP | `error` | When |
+|---|---|---|
+| 422 | `invalid_action` | The receiver predates the extension or cannot use the 042 health function. This takes precedence over malformed closure fields. |
+| 422 | `invalid_request` | A self-recovery field, the exact member set or the recovery window is invalid. |
+| 409 | `binding_changed` | The active customer binding, tenant-scoped workflow, alert or ticket no longer matches, or the customer is no longer operational. |
+| 409 | `ticket_touched` | A person took ownership, the ticket is no longer eligible, or the untouched interval cannot be established. |
+| 409 | `not_working` | The workflow has handed off or already closed. A human-owned workflow returns `ticket_touched`. |
+| 409 | `version_conflict` | The working version differs or an existing receipt has the same event key with different request bytes. |
+
+These refusals have exactly two keys, `{"ok":false,"error":"<code>"}`.
+On `version_conflict` Milepost reads status and decides again. Other definite
+4xx refusals use the existing handoff. On a 5xx or timeout, retry the same event and body.
 
 <a id="prepared-v2-assignee-handback"></a>
 
@@ -650,7 +696,7 @@ JOIN westy_workflows AS w ON w.tenant_id = b.tenant_id AND w.id = b.workflow_id
 LEFT JOIN westy_workflow_log_state AS s ON s.tenant_id = b.tenant_id AND s.workflow_id = b.workflow_id
 SET b.state = 'waiting_for_time', b.detail_code = 'qa_not_received', b.updated_at = UTC_TIMESTAMP()
 WHERE b.tenant_id = :tenant_id AND t.slug = :tenant_slug AND b.id = :outbox_id
-  AND w.state <> 'closed_no_action'
+  AND w.state NOT IN ('closed_no_action','closed_self_recovered')
   AND w.customer_id = :customer_id AND w.customer_id <> '4ebaeefa-b101-47f8-ac76-e49ab309d272'
   AND b.state = 'qa_pending' AND b.payload_json IS NULL AND b.payload_sha256 IS NULL
   AND b.created_at <= TIMESTAMPADD(HOUR, -GREATEST(48, LEAST(336, COALESCE(:qa_release_hours, 72))), UTC_TIMESTAMP())
@@ -698,6 +744,56 @@ It can show HTTP 500 when staff try to log time on a no-action ticket.
 The original v1 actions still work, and the old receiver answers `close_no_action` with HTTP 422 and `{"ok":false,"error":"invalid_action"}`.
 The database still blocks time entries and billing outbox rows for a no-action closure.
 Reapplying 036 alone would shrink the receipt action enum.
+
+### Migration 042 rollout
+
+1. Release Milepost s2c first. It must understand `closed_self_recovered` in status before Safeharbor can report it.
+2. Apply `bash deploy/deploy.sh --migrate app/db/migrations/042_westy_close_self_recovered.sql` after 041 during the Safeharbor write freeze. The code and 042 can ship in the same deploy. Applying 042 first and deploying the new code afterward also works. The prior receiver can still use `close_no_action` and v2.
+3. From the runtime account, run the following query after apply or replay. Both columns must return `1`.
+
+```sql
+SELECT westy_close_no_action_schema_health(), westy_close_self_recovered_schema_health();
+```
+
+Migration 042 saves each user and host with a routine-level `EXECUTE` grant on
+`westy_close_no_action_schema_health` in the InnoDB table `westy_042_execute_grantees`.
+It preserves exact hosts and anonymous accounts (an empty user name). Each
+replay adds any current grantees to the saved list. The migration account needs
+read access to `mysql.procs_priv`, the migration's DDL privileges, and authority
+to grant `EXECUTE` on both functions in the Safeharbor database. Before either
+function is dropped, 042 reissues the old function's grant for every saved account.
+It also checks the migration account can grant itself `EXECUTE` on the newly
+created helper. This catches a grant option scoped only to the old function,
+which disappears when that function is dropped.
+After recreating the functions it grants each account `EXECUTE` on both.
+Only `EXECUTE` carries over. An operator who needs `ALTER ROUTINE` or
+`WITH GRANT OPTION` on a recreated function must grant it separately.
+
+On an intact 041 or 042 installation, a preflight access denial leaves the
+installed health functions and their grants in place. A later interruption can leave either function missing
+or returning zero, and the receiver can return `invalid_action`. Keep the write
+freeze and leave `westy_042_execute_grantees` in place. Correct the reported error
+(for example, grant authority or a metadata lock), then rerun the same 042
+migration from the beginning in a fresh connection. If the old function is
+missing, the replay creates a zero-health target for its grant preflight. On
+success it removes the helper procedure and drops the saved table last. Verify
+both health results as the runtime account before ending the freeze.
+
+If the old function had no explicit grantees, the migration still completes.
+For that case and for a fresh install, grant both functions to the existing
+runtime user and host, substituting the actual account for the placeholders.
+
+```sql
+GRANT EXECUTE ON FUNCTION westy_close_no_action_schema_health TO 'runtime_user'@'runtime_host';
+GRANT EXECUTE ON FUNCTION westy_close_self_recovered_schema_health TO 'runtime_user'@'runtime_host';
+```
+
+Use the existing fresh-install file sequence. `schema.sql` includes the 042
+block. After 042, retain the schema and receipts and replay only 042 to restore
+its guards. Replaying 041 or 036 would narrow an enum. If the receiver code
+rolls back to the 041-compatible release, Milepost resumes its ordinary
+handoff on `invalid_action`. Existing self-recoveries keep their state in status
+and their time-entry guard. The older ticket card shows “Workflow status unavailable”.
 
 Validation: `php app/tests/westy_workflow_test.php` and the disposable MySQL
 `westy_workflow_mysql_test.php` cover contextual auth, malformed/duplicate JSON,

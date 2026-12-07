@@ -127,6 +127,29 @@ test('confirmed takeover preserves draft and makes human ownership visible', asy
   assert.deepEqual(errors, []);
 });
 
+test('an alert that recovered by itself keeps its heading and time refusal after a staff edit', async (t) => {
+  const recovered = execFileSync('php', ['-r', `require $argv[1]; echo westy_workflow_card([
+    'ticket_id'=>42,'workflow_key'=>'22222222-2222-4222-8222-222222222222','state'=>'closed_self_recovered',
+    'closed_at'=>'2026-11-30 01:00:00','alert_resolved_at'=>'2026-11-30 00:45:00','evidence_sha256'=>str_repeat('a',64),
+    'job_id'=>null,'summary'=>'The alert cleared.']);`, path.join(ROOT, 'app/lib/westy_workflow.php')], { encoding: 'utf8' });
+  const message = 'This ticket was closed without action and cannot receive time entries. Log the work on a new ticket.';
+  const edit = '<button type="button" class="rail-btn" data-action="assignee" data-id="42">Assign to me</button>';
+  const html = PAGE.replace(card, recovered + edit).replace('</textarea>', '</textarea><label id="timer-log-chip">Log time</label>');
+  const { page, errors } = await fixture(t, { width: 390, html, actionResult: { time_entry_refusal: message } });
+  const workflow = page.locator('.westy-workflow-card');
+  assert.equal(await workflow.getByRole('heading', { name: 'Alert recovered by itself' }).count(), 1);
+  await page.getByRole('button', { name: 'Assign to me' }).click();
+  await page.getByText('Fixture technician', { exact: true }).waitFor();
+  assert.equal(await workflow.getByRole('heading', { name: 'Alert recovered by itself' }).count(), 1);
+  assert.equal(await workflow.getAttribute('data-workflow-state'), 'closed_self_recovered');
+  await workflow.getByText('Self-recovery evidence').click();
+  assert.equal(await workflow.getByText('Alert recovered 2026-11-30 00:45:00 UTC').isVisible(), true);
+  assert.equal(await workflow.getByRole('link', { name: 'Review time & billing' }).count(), 0);
+  assert.equal(await page.locator('#reply-form').getByText(message, { exact: true }).isVisible(), true);
+  assert.equal(await page.locator('#timer-log-chip').isVisible(), false);
+  assert.deepEqual(errors, []);
+});
+
 test('a staff edit keeps the read-only closure visible on the ticket', async (t) => {
   const edit = '<button type="button" class="rail-btn" data-action="assignee" data-id="42">Assign to me</button>';
   const { page, errors } = await fixture(t, { width: 390, html: PAGE.replace(card, closed + edit) });

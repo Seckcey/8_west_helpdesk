@@ -204,7 +204,7 @@
       if (typeof r.status === "string" && $("#thread")) paintTicketStatus(r.status);
       if (r.time_entry_refusal) showTimeRefusal(id, r.time_entry_refusal);
       const workflow = $(".westy-workflow-card");
-      if (workflow && workflow.dataset.workflowState !== "closed_no_action") {
+      if (workflow && !["closed_no_action", "closed_self_recovered"].includes(workflow.dataset.workflowState)) {
         if (typeof r.closed_workflow_card === "string") {
           workflow.outerHTML = r.closed_workflow_card;
         } else {

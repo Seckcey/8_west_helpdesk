@@ -606,6 +606,324 @@ ww_takeback_windows($pdo,$settings,$p,$v2status);
 ww_takeback_binding_cases($pdo,$settings,$p);
 if (!$mysql) ww_takeback_tenants($pdo,$settings,$p,20900);
 
+/** Freeze the PHP wall clock only for the three replies that put it on the wire. */
+function ww_dated_replies(PDO $pdo, ?array $login, array $settings, array $resume, array $grant, int $at): array {
+    $code = <<<'PHP'
+require $argv[1];
+$in = json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);
+$fixtureTime = $in['at'];
+function gmdate(string $format, ?int $timestamp=null): string {
+    global $fixtureTime;
+    return (new DateTimeImmutable('@'.($timestamp ?? $fixtureTime)))->format($format);
+}
+$login = $in['login'];
+$db = new PDO($login['dsn'],$login['user'],$login['pass'],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);
+if ($db->getAttribute(PDO::ATTR_DRIVER_NAME)==='mysql') $db->exec("SET time_zone='+00:00'");
+else $db->exec('PRAGMA foreign_keys=ON');
+$raw = json_encode($in['resume'],JSON_THROW_ON_ERROR);
+$replies['resume'] = westy_workflow_receive($db,$in['settings'],westy_workflow_request($raw,$fixtureTime),hash('sha256',$raw));
+$replies['grant create'] = westy_workflow_grant_action($db,1,1,$in['grant']);
+$fixtureTime += 60;
+$replies['grant cancel'] = westy_workflow_grant_action($db,1,1,array_replace($in['grant'],['action'=>'cancel']));
+echo json_encode($replies,JSON_THROW_ON_ERROR);
+PHP;
+    $snapshot = null;
+    try {
+        if ($login === null) {
+            $snapshot = tempnam(sys_get_temp_dir(),'westy-wire-');
+            if ($snapshot === false) throw new RuntimeException('Could not create SQLite fixture copy');
+            $pdo->prepare('VACUUM INTO ?')->execute([$snapshot]);
+            $login = ['dsn'=>'sqlite:'.$snapshot,'user'=>null,'pass'=>null];
+        }
+        $child = proc_open([PHP_BINARY,'-d','disable_functions=gmdate','-r',$code,__DIR__.'/../lib/westy_workflow_grants.php'],
+            [0=>['pipe','r'],1=>['pipe','w'],2=>STDERR],$pipes);
+        if (!is_resource($child)) throw new RuntimeException('Could not start dated workflow fixture');
+        fwrite($pipes[0],json_encode(compact('login','settings','resume','grant','at'),JSON_THROW_ON_ERROR));
+        fclose($pipes[0]);
+        $output = stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        ww_check(proc_close($child)===0,'dated workflow fixture completed');
+        return json_decode($output,true,32,JSON_THROW_ON_ERROR);
+    } finally {
+        if (is_string($snapshot)) unlink($snapshot);
+    }
+}
+
+/** The same receiver scenarios run against SQLite and the actual migrated MySQL tables. */
+function ww_prior_replies(PDO $pdo, array $settings, array $base, array $v2status, ?array $login=null): void {
+    // Fixed ticket IDs and a dated handoff keep these wire fixtures identical on either database.
+    $claim = array_replace($base,['event_key'=>ww_key(40000),'workflow_key'=>ww_key(40001),'alert_key'=>'alert:40002']);
+    $pdo->prepare("INSERT INTO tickets (id,tenant_id,client_id,subject,priority,status,channel,external_key,auto_close_eligible)
+        VALUES(4800,1,1,'Existing alert','normal','open','alert',?,1)")->execute([$claim['alert_key']]);
+    ww_send($pdo,$settings,$claim);
+    $closed = ww_send($pdo,$settings,ww_close_request($claim,40003,time()));
+    $status = ww_send($pdo,$settings,array_replace($claim,['action'=>'status','event_key'=>ww_key(40004)]));
+    $at = strtotime('2026-10-01 12:00:00 UTC');
+    [,,$fresh] = ww_past_handoff($pdo,$base,$v2status,40100,$at-21600);
+    $fresh['occurred_at'] = gmdate('Y-m-d\TH:i:s\Z',$at);
+    $takeback = ww_takeback($fresh,2,40110,1,$at);
+    $taken = ww_send_at($pdo,$settings,$takeback,$at);
+    $status2 = ww_send_at($pdo,$settings,$fresh,$at);
+    $resume = array_replace($fresh,['action'=>'resume','event_key'=>ww_key(40120),'expected_version'=>2,
+        'grant_key'=>$takeback['grant_key'],'continuation_key'=>ww_key(40121),'summary'=>'Prior commands were not dispatched.']);
+    $replies = ['close_no_action'=>$closed,'takeback'=>$taken,'v1 status'=>$status,'v2 status'=>$status2];
+    $ticket = $pdo->prepare("INSERT INTO tickets(id,tenant_id,client_id,subject,priority,status,channel,external_key,auto_close_eligible)
+        VALUES(?,1,1,'Existing alert','normal','open','alert',?,1)");
+    $claim = array_replace($base,['event_key'=>ww_key(40200),'workflow_key'=>ww_key(40201),'alert_key'=>'alert:40202']);
+    $ticket->execute([4810,$claim['alert_key']]);
+    ww_send($pdo,$settings,$claim);
+    $replies['escalate'] = ww_send($pdo,$settings,array_replace($claim,['action'=>'escalate','event_key'=>ww_key(40203),'expected_version'=>1,'assignee_id'=>1]));
+    $grant = ['action'=>'create','ticket_id'=>4810,'workflow_key'=>$claim['workflow_key'],'expected_version'=>2,'grant_key'=>ww_key(40204)];
+    $replies += ww_dated_replies($pdo,$login,$settings,$resume,$grant,$at);
+
+    $claim = array_replace($base,['event_key'=>ww_key(40300),'workflow_key'=>ww_key(40301),'alert_key'=>'alert:40302']);
+    $ticket->execute([4811,$claim['alert_key']]);
+    ww_send($pdo,$settings,$claim);
+    $jobTime = gmdate('Y-m-d\TH:i:s\Z');
+    $replies['resolve'] = ww_send($pdo,$settings,array_replace($claim,['action'=>'resolve','event_key'=>ww_key(40303),'expected_version'=>1,
+        'verification_method'=>'agent_job_and_alert_recovery','evidence_sha256'=>str_repeat('a',64),'job_id'=>71,
+        'occurred_at'=>$jobTime,'job_completed_at'=>$jobTime,'alert_resolved_at'=>$jobTime]));
+    // Captured by running this fixture on ec87fbc, before the self-recovery receiver was added.
+    $expected = [
+        'escalate' => '{"ok":true,"action":"escalate","ticket_id":4810,"workflow_key":"00009d09-aaaa-4aaa-8aaa-aaaaaaaaaaaa","version":2,"state":"needs_human","ticket_url":"https://safeharbor.8westit.com/ticket.php?id=4810","receipt_id":"00009d0b-aaaa-4aaa-8aaa-aaaaaaaaaaaa","replayed":false,"event_key":"00009d0b-aaaa-4aaa-8aaa-aaaaaaaaaaaa","tenant_slug":"8west","customer_id":"00000064-aaaa-4aaa-8aaa-aaaaaaaaaaaa","alert_key":"alert:40202"}',
+        'resolve' => '{"ok":true,"action":"resolve","ticket_id":4811,"workflow_key":"00009d6d-aaaa-4aaa-8aaa-aaaaaaaaaaaa","version":2,"state":"resolved","ticket_url":"https://safeharbor.8westit.com/ticket.php?id=4811","receipt_id":"00009d6f-aaaa-4aaa-8aaa-aaaaaaaaaaaa","replayed":false,"event_key":"00009d6f-aaaa-4aaa-8aaa-aaaaaaaaaaaa","tenant_slug":"8west","customer_id":"00000064-aaaa-4aaa-8aaa-aaaaaaaaaaaa","alert_key":"alert:40302"}',
+        'grant create' => '{"ok":true,"action":"create","ticket_id":4810,"workflow_key":"00009d09-aaaa-4aaa-8aaa-aaaaaaaaaaaa","grant_key":"00009d0c-aaaa-4aaa-8aaa-aaaaaaaaaaaa","expected_version":2,"assignee_id":1,"grant_state":"pending","created_at":"2026-10-01T12:00:00Z","cancelled_at":null}',
+        'grant cancel' => '{"ok":true,"action":"cancel","ticket_id":4810,"workflow_key":"00009d09-aaaa-4aaa-8aaa-aaaaaaaaaaaa","grant_key":"00009d0c-aaaa-4aaa-8aaa-aaaaaaaaaaaa","expected_version":2,"assignee_id":1,"grant_state":"cancelled","created_at":"2026-10-01T12:00:00Z","cancelled_at":"2026-10-01T12:01:00Z"}',
+        'close_no_action' => '{"ok":true,"action":"close_no_action","ticket_id":4800,"workflow_key":"00009c41-aaaa-4aaa-8aaa-aaaaaaaaaaaa","version":2,"state":"closed_no_action","ticket_url":"https://safeharbor.8westit.com/ticket.php?id=4800","receipt_id":"00009c43-aaaa-4aaa-8aaa-aaaaaaaaaaaa","replayed":false,"event_key":"00009c43-aaaa-4aaa-8aaa-aaaaaaaaaaaa","tenant_slug":"8west","customer_id":"00000064-aaaa-4aaa-8aaa-aaaaaaaaaaaa","alert_key":"alert:40002"}',
+        'takeback' => '{"schema_version":2,"ok":true,"action":"takeback","ticket_id":4801,"workflow_key":"00009ca5-aaaa-4aaa-8aaa-aaaaaaaaaaaa","version":2,"state":"needs_human","ticket_url":"https://safeharbor.8westit.com/ticket.php?id=4801","receipt_id":null,"replayed":false,"event_key":"00009cae-aaaa-4aaa-8aaa-aaaaaaaaaaaa","tenant_slug":"8west","customer_id":"00000064-aaaa-4aaa-8aaa-aaaaaaaaaaaa","alert_key":"alert:40102","binding":{"client_id":1,"status":"active"},"ticket":{"client_id":1,"status":"open","assignee_id":1,"merged_into_id":null,"resolved_at":null},"pending_grant":{"grant_key":"00009caf-aaaa-4aaa-8aaa-aaaaaaaaaaaa","assignee_id":1,"expected_version":2,"created_at":"2026-10-01T12:00:00Z","issuer":"system"},"accepted_continuation":null}',
+        'resume' => '{"schema_version":2,"ok":true,"action":"resume","ticket_id":4801,"workflow_key":"00009ca5-aaaa-4aaa-8aaa-aaaaaaaaaaaa","version":3,"state":"working","ticket_url":"https://safeharbor.8westit.com/ticket.php?id=4801","receipt_id":"00009cb8-aaaa-4aaa-8aaa-aaaaaaaaaaaa","replayed":false,"event_key":"00009cb8-aaaa-4aaa-8aaa-aaaaaaaaaaaa","tenant_slug":"8west","customer_id":"00000064-aaaa-4aaa-8aaa-aaaaaaaaaaaa","alert_key":"alert:40102","grant_key":"00009caf-aaaa-4aaa-8aaa-aaaaaaaaaaaa","continuation_key":"00009cb9-aaaa-4aaa-8aaa-aaaaaaaaaaaa","accepted_at":"2026-10-01T12:00:00Z","request_sha256":"5dc1fa061f726362bac1d6a0d054abbbfcb185f38d4c5403e51a7536c8538a96"}',
+        'v1 status' => '{"ok":true,"action":"status","ticket_id":4800,"workflow_key":"00009c41-aaaa-4aaa-8aaa-aaaaaaaaaaaa","version":2,"state":"closed_no_action","ticket_url":"https://safeharbor.8westit.com/ticket.php?id=4800","receipt_id":null,"replayed":false,"event_key":"00009c44-aaaa-4aaa-8aaa-aaaaaaaaaaaa","tenant_slug":"8west","customer_id":"00000064-aaaa-4aaa-8aaa-aaaaaaaaaaaa","alert_key":"alert:40002"}',
+        'v2 status' => '{"schema_version":2,"ok":true,"action":"status","ticket_id":4801,"workflow_key":"00009ca5-aaaa-4aaa-8aaa-aaaaaaaaaaaa","version":2,"state":"needs_human","ticket_url":"https://safeharbor.8westit.com/ticket.php?id=4801","receipt_id":null,"replayed":false,"event_key":"00000b54-aaaa-4aaa-8aaa-aaaaaaaaaaaa","tenant_slug":"8west","customer_id":"00000064-aaaa-4aaa-8aaa-aaaaaaaaaaaa","alert_key":"alert:40102","binding":{"client_id":1,"status":"active"},"ticket":{"client_id":1,"status":"open","assignee_id":1,"merged_into_id":null,"resolved_at":null},"pending_grant":{"grant_key":"00009caf-aaaa-4aaa-8aaa-aaaaaaaaaaaa","assignee_id":1,"expected_version":2,"created_at":"2026-10-01T12:00:00Z","issuer":"system"},"accepted_continuation":null}',
+    ];
+    foreach ($expected as $action=>$bytes) {
+        ww_check(json_encode($replies[$action],JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR)===$bytes,"unchanged $action wire bytes");
+    }
+}
+
+function ww_self_request(array $claim, int $event, int $when, int $version = 1): array {
+    return array_replace($claim,['action'=>'close_self_recovered','event_key'=>ww_key($event),'expected_version'=>$version,
+        'summary'=>'The original alert cleared before any repair ran.','occurred_at'=>gmdate('Y-m-d\TH:i:s\Z',$when),
+        'verification_method'=>'alert_self_recovery','evidence_sha256'=>str_repeat('a',64),'job_id'=>null,'job_completed_at'=>null,
+        'alert_resolved_at'=>gmdate('Y-m-d\TH:i:s\Z',$when-900),'assignee_id'=>null]);
+}
+
+function ww_self_send(PDO $pdo, array $settings, array $request): array {
+    $raw = json_encode($request,JSON_THROW_ON_ERROR);
+    $parsed = westy_workflow_request($raw,requireCloseSelfRecovered:static fn()=>westy_workflow_schema_ready($pdo,'close_self_recovered'));
+    return westy_workflow_receive($pdo,$settings,$parsed,hash('sha256',$raw));
+}
+
+function ww_self_envelope(array $base, array $v2status): void {
+    $at = time();
+    $utc = static fn(int $stamp):string=>gmdate('Y-m-d\TH:i:s\Z',$stamp);
+    $self = ww_self_request($base,41000,$at);
+    $parse = static fn(string $raw):array=>westy_workflow_request($raw,$at,null,static fn()=>true);
+    foreach ([900,86400] as $age) {
+        $valid = array_replace($self,['alert_resolved_at'=>$utc($at-$age)]);
+        ww_check(count($valid)===16 && $parse(json_encode($valid))===$valid,"exact v1 self-recovery envelope at $age seconds");
+    }
+    foreach ([
+        ['alert_resolved_at'=>$utc($at-899)],['alert_resolved_at'=>$utc($at-86401)],['alert_resolved_at'=>null],
+        ['verification_method'=>'agent_read_only_check'],['verification_method'=>null],['job_id'=>1],['job_completed_at'=>$utc($at)],
+        ['assignee_id'=>1],['evidence_sha256'=>null],['evidence_sha256'=>str_repeat('A',64)],['evidence_sha256'=>str_repeat('a',63)],
+        ['summary'=>' '],['summary'=>str_repeat('x',2001)],['summary'=>"bad\x1f"],['expected_version'=>0],['expected_version'=>'1'],
+        ['event_key'=>'bad'],['workflow_key'=>false],['customer_id'=>null],['tenant_slug'=>'MSP'],['alert_key'=>'alert:18446744073709551616'],
+        ['schema_version'=>'1'],['unexpected'=>1],['occurred_at'=>$utc($at+31),'alert_resolved_at'=>$utc($at+31-900)],
+        ['occurred_at'=>$utc($at-86401),'alert_resolved_at'=>$utc($at-86401-900)],['occurred_at'=>'2026-02-30T00:00:00Z'],
+    ] as $change) {
+        ww_error(fn()=>$parse(json_encode(array_replace($self,$change))),'invalid_request','invalid self-recovery '.key($change));
+    }
+    ww_error(fn()=>$parse(json_encode(array_diff_key($self,['job_id'=>true]))),'invalid_request','missing nullable member');
+    ww_error(fn()=>$parse(substr(json_encode($self),0,-1).',"job_id":null}'),'invalid_request','duplicate nullable member');
+    ww_error(fn()=>$parse(json_encode(array_replace($base,['action'=>'approve_command']))),'invalid_action','unrecognized v1 action');
+    ww_error(fn()=>$parse(json_encode(array_replace($v2status,['action'=>'close_self_recovered']))),'invalid_action','no v2 self-recovery action');
+    ww_error(fn()=>westy_workflow_request(json_encode(array_replace($self,['summary'=>''])),$at),'invalid_action','no self-recovery capability supplied');
+    ww_error(fn()=>westy_workflow_request(json_encode($self),$at,null,static fn()=>false),'invalid_action','capability reports unavailable');
+}
+
+function ww_self_unavailable(PDO $pdo, array $settings, array $base): void {
+    foreach (['Valid facts',''] as $summary) {
+        $request = array_replace(ww_self_request($base,41001,time()),['summary'=>$summary]);
+        $raw = json_encode($request,JSON_THROW_ON_ERROR);
+        ww_error(fn()=>ww_self_send($pdo,$settings,$request),'invalid_action','unavailable capability precedes field validation');
+        ww_error(fn()=>westy_workflow_receive($pdo,$settings,$request,hash('sha256',$raw)),'invalid_action','receiver independently checks the capability');
+    }
+}
+
+function ww_self_claim(PDO $pdo, array $settings, array $base, int $seed): array {
+    $claim = array_replace($base,['workflow_key'=>ww_key($seed+1),'event_key'=>ww_key($seed),'alert_key'=>'alert:'.$seed]);
+    $ticket = ww_send($pdo,$settings,$claim);
+    return [$claim,(int)$ticket['ticket_id']];
+}
+
+function ww_self_refused(PDO $pdo, array $settings, array $request, string $reason, string $scenario): void {
+    $before = ww_snapshot($pdo);
+    ww_error(fn()=>ww_self_send($pdo,$settings,$request),$reason,"self-recovery refuses $scenario");
+    ww_check(ww_snapshot($pdo)===$before,"$scenario preserves both tenants' records");
+}
+
+function ww_self_cases(PDO $pdo, array $settings, array $base, array $v2status): array {
+    $pdo->exec("INSERT INTO tickets(id,tenant_id,client_id,subject,priority,status,channel,external_key,auto_close_eligible)
+        VALUES(4821,1,1,'Existing alert','normal','open','alert','alert:41010',1)");
+    [$claim,$id] = ww_self_claim($pdo,$settings,$base,41010);
+    $self = ww_self_request($claim,41012,time());
+    $before = ww_snapshot($pdo);
+    foreach ([null,0,2,3,4,'1'] as $version) {
+        $wrong = array_replace($self,['schema_version'=>$version]);
+        if ($version === null) unset($wrong['schema_version']);
+        ww_error(fn()=>westy_workflow_receive($pdo,$settings,$wrong,hash('sha256',json_encode($wrong))),
+            'invalid_action','direct self-recovery with missing or foreign schema '.json_encode($version));
+        ww_check(ww_snapshot($pdo)===$before,'wrong-version direct delivery writes nothing');
+    }
+    $badSummary = array_replace($self,['summary'=>"Invalid \x97 byte"]);
+    ww_error(fn()=>westy_workflow_receive($pdo,$settings,$badSummary,hash('sha256','direct invalid UTF-8')),
+        'invalid_request','direct delivery refuses invalid UTF-8 before storing a finding');
+    ww_check(ww_snapshot($pdo)===$before,'invalid UTF-8 leaves the ticket, finding and receipt untouched');
+    $self['summary'] = "  Recovered \u{2014} l\u{2019}alerte est r\u{00e9}solue.\n  ";
+    // Reordered incoming members must not reorder the receipt.
+    $self = array_reverse($self,true);
+    $result = ww_self_send($pdo,$settings,$self);
+    $expected = '{"ok":true,"action":"close_self_recovered","ticket_id":4821,"workflow_key":"0000a033-aaaa-4aaa-8aaa-aaaaaaaaaaaa","version":2,"state":"closed_self_recovered","ticket_url":"https://safeharbor.8westit.com/ticket.php?id=4821","receipt_id":"0000a034-aaaa-4aaa-8aaa-aaaaaaaaaaaa","replayed":false,"event_key":"0000a034-aaaa-4aaa-8aaa-aaaaaaaaaaaa","tenant_slug":"8west","customer_id":"00000064-aaaa-4aaa-8aaa-aaaaaaaaaaaa","alert_key":"alert:41010"}';
+    ww_check(json_encode($result,JSON_UNESCAPED_SLASHES)===$expected,'accepted self-recovery receipt bytes');
+    $run = westy_workflow_ticket($pdo,1,$id);
+    $ticket = westy_workflow_row($pdo,'SELECT * FROM tickets WHERE tenant_id=? AND id=?',[1,$id]);
+    ww_check($ticket['status']==='resolved' && (int)$ticket['auto_close_eligible']===0 && $ticket['resolved_at']!==null
+        && $ticket['resolved_at']===$run['closed_at'] && $run['closed_at']===$run['updated_at'],'workflow and ticket close together');
+    ww_check($run['state']==='closed_self_recovered' && (int)$run['version']===2 && $run['job_id']===null && $run['job_completed_at']===null
+        && $run['alert_resolved_at']===gmdate('Y-m-d H:i:s',strtotime($self['alert_resolved_at'])) && $run['summary']===$self['summary']
+        && $run['evidence_sha256']===$self['evidence_sha256'] && $run['billing_state']===null,'self-recovery proof stored without a billing handoff or job');
+    $receipts = $pdo->prepare("SELECT * FROM westy_workflow_receipts WHERE tenant_id=? AND workflow_id=? AND action='close_no_action'");
+    $receipts->execute([1,$run['id']]);
+    $rows = $receipts->fetchAll(PDO::FETCH_ASSOC);
+    ww_check(count($rows)===1 && $rows[0]['event_key']===$self['event_key'] && (int)$rows[0]['version']===2
+        && $rows[0]['request_sha256']===hash('sha256',json_encode($self)) && ww_same(json_decode($rows[0]['response_json'],true),$result)
+        && $rows[0]['received_at']===$run['closed_at'],'one immutable no-charge receipt stores the truthful response');
+    $messages = westy_workflow_row($pdo,'SELECT COUNT(*) AS total FROM messages m JOIN tickets t ON t.id=m.ticket_id WHERE t.tenant_id=? AND t.id=?',[1,$id]);
+    ww_check((int)$messages['total']===2 && ww_last_message($pdo,1,$id)===['author_name'=>'Westy workflow','kind'=>'system',
+        'body'=>'Westy close_self_recovered: '.$self['summary']],'one system finding follows the claim');
+    $before = ww_snapshot($pdo);
+    ww_check(json_encode(ww_self_send($pdo,$settings,$self),JSON_UNESCAPED_SLASHES)===str_replace('"replayed":false','"replayed":true',$expected)
+        && ww_snapshot($pdo)===$before,'exact self-recovery replay preserves the receipt order and all rows');
+    ww_self_refused($pdo,$settings,array_replace($self,['summary'=>'Different body.']),'version_conflict','changed-body replay');
+    ww_self_refused($pdo,$settings,array_replace($self,['event_key'=>ww_key(41013)]),'not_working','second close under a fresh key');
+    $s1 = ww_send($pdo,$settings,array_replace($claim,['action'=>'status','event_key'=>ww_key(41014)]));
+    $s2 = ww_send($pdo,$settings,array_replace($v2status,['workflow_key'=>$claim['workflow_key'],'alert_key'=>$claim['alert_key']]));
+    ww_check($s1['state']==='closed_self_recovered' && $s2['state']===$s1['state'] && $s2['pending_grant']===null
+        && $s2['ticket']['status']==='resolved' && ww_snapshot($pdo)===$before,'both status versions report the final state without writes');
+    $card = westy_workflow_card(array_replace($run,['billing_state'=>'qa_pending']));
+    ww_check(str_contains($card,'Alert recovered by itself') && str_contains($card,'Self-recovery evidence')
+        && str_contains($card,'Alert recovered '.$run['alert_resolved_at'].' UTC') && !str_contains($card,'Agent job')
+        && !str_contains($card,'/time.php') && !str_contains($card,'Waiting for the 24-hour review'),'staff card shows alert proof only');
+    ww_check(westy_workflow_ticket_owners($pdo,1,[$ticket])[0]['closed_no_action']===true,'self-recovery sets the existing time restriction');
+    $pdo->prepare("INSERT INTO messages(ticket_id,author_name,kind,body) SELECT id,'Tech','note','Reviewed' FROM tickets WHERE tenant_id=? AND id=?")->execute([1,$id]);
+    $pdo->prepare("UPDATE tickets SET status='open',resolved_at=NULL WHERE tenant_id=? AND id=?")->execute([1,$id]);
+    ww_check(westy_workflow_ticket($pdo,1,$id)===$run && westy_workflow_has_closure($pdo,1,(int)$run['id']),
+        'staff note and reopen preserve the final version, closure receipt and proof');
+    return $run;
+}
+
+function ww_self_conflicts(PDO $pdo, array $settings, array $base, array $v2status): void {
+    foreach (['note','client','tech','time','assignee','status and revert','merged away','merged in','already resolved','not in progress'] as $i=>$kind) {
+        $seed = 41100+$i*10;
+        [$claim,$id] = ww_self_claim($pdo,$settings,$base,$seed);
+        $run = westy_workflow_ticket($pdo,1,$id);
+        $at = westy_workflow_row($pdo,"SELECT received_at FROM westy_workflow_receipts WHERE tenant_id=? AND workflow_id=? AND action='claim'",[1,$run['id']])['received_at'];
+        if (in_array($kind,['note','client','tech'],true)) {
+            $pdo->prepare("INSERT INTO messages(ticket_id,author_name,kind,body,created_at) SELECT id,'Person',?,'Investigating',? FROM tickets WHERE tenant_id=? AND id=?")
+                ->execute([$kind,$at,1,$id]);
+        } elseif ($kind==='time') {
+            $pdo->prepare('INSERT INTO time_entries(tenant_id,ticket_id) VALUES(?,?)')->execute([1,$id]);
+        } elseif ($kind==='merged in') {
+            $pdo->prepare("INSERT INTO tickets(tenant_id,client_id,status,merged_into_id,resolved_at) VALUES(1,1,'resolved',?,?)")->execute([$id,$at]);
+        } else {
+            $change = match ($kind) {
+                'assignee'=>'assignee_id=1','merged away'=>'merged_into_id=4821','already resolved'=>'resolved_at=updated_at',
+                default=>"status='waiting'",
+            };
+            $pdo->prepare("UPDATE tickets SET $change WHERE tenant_id=? AND id=?")->execute([1,$id]);
+            if ($kind==='status and revert') $pdo->prepare("UPDATE tickets SET status='in_progress' WHERE tenant_id=? AND id=?")->execute([1,$id]);
+        }
+        // Exercise the independent activity and ticket checks as well as the actual takeover triggers.
+        if (!in_array($kind,['note','status and revert'],true)) {
+            $pdo->prepare("UPDATE westy_workflows SET state='working',version=1 WHERE tenant_id=? AND ticket_id=?")->execute([1,$id]);
+        }
+        ww_self_refused($pdo,$settings,ww_self_request($claim,$seed+2,time()),'ticket_touched',$kind);
+    }
+
+    // The older MySQL fixture has a valid restoration receipt for the original customer.
+    // Give this binding its own history so an inactive event really makes the customer non-operational.
+    $customer = ww_key(41304);
+    $pdo->prepare('INSERT INTO clients(id,tenant_id) VALUES(?,1),(?,1)')->execute([41305,41306]);
+    $pdo->prepare("INSERT INTO suite_customer_sync_bindings(tenant_id,client_id,customer_id,status) VALUES(1,?,?,'active')")->execute([41305,$customer]);
+    [$claim] = ww_self_claim($pdo,$settings,array_replace($base,['customer_id'=>$customer]),41300);
+    ww_send($pdo,$settings,array_replace($claim,['event_key'=>ww_key(41302),'action'=>'progress','expected_version'=>1]));
+    $self = ww_self_request($claim,41303,time(),2);
+    foreach ([1,3] as $version) ww_self_refused($pdo,$settings,array_replace($self,['expected_version'=>$version]),'version_conflict',"expected version $version");
+    foreach ([
+        ['customer_id'=>ww_key(8121)], ['customer_id'=>ww_key(8120)], ['alert_key'=>'alert:41010'],
+        ['alert_key'=>'alert:999999'], ['workflow_key'=>ww_key(8123)],
+    ] as $change) ww_self_refused($pdo,$settings,array_replace($self,$change),'binding_changed',key($change).' '.$change[key($change)]);
+    // 8123 is the internal tenant's live claim from ww_no_action_cases.
+    $binding = $pdo->prepare('UPDATE suite_customer_sync_bindings SET status=?,client_id=? WHERE tenant_id=? AND customer_id=?');
+    foreach ([['inactive',41305],['active',41306]] as [$status,$client]) {
+        $binding->execute([$status,$client,1,$customer]);
+        ww_self_refused($pdo,$settings,$self,'binding_changed',"$status binding to $client");
+    }
+    $binding->execute(['active',41305,1,$customer]);
+    $pdo->prepare("INSERT INTO suite_customer_sync_events(tenant_id,binding_id,status)
+        SELECT tenant_id,id,'inactive' FROM suite_customer_sync_bindings WHERE tenant_id=? AND customer_id=?")->execute([1,$customer]);
+    ww_self_refused($pdo,$settings,$self,'binding_changed','non-operational customer');
+
+    foreach (['needs_human','resolved','closed_no_action'] as $i=>$state) {
+        $seed = 41400+$i*10;
+        [$claim] = ww_self_claim($pdo,$settings,$base,$seed);
+        $event = ww_close_request($claim,$seed+2,time());
+        if ($state==='needs_human') $event = array_replace($claim,['action'=>'escalate','event_key'=>ww_key($seed+2),'expected_version'=>1,'assignee_id'=>1]);
+        if ($state==='resolved') $event = array_replace($event,['action'=>'resolve','verification_method'=>'agent_job_and_alert_recovery','alert_resolved_at'=>$event['occurred_at']]);
+        ww_send($pdo,$settings,$event);
+        ww_self_refused($pdo,$settings,ww_self_request($claim,$seed+3,time(),2),'not_working',$state);
+    }
+
+    // A historical working row without its original claim cannot establish the untouched window.
+    $pdo->exec("INSERT INTO tickets(tenant_id,client_id,status,external_key) VALUES(1,1,'in_progress','alert:41500')");
+    $id = (int)$pdo->lastInsertId();
+    $now = gmdate('Y-m-d H:i:s');
+    $pdo->prepare("INSERT INTO westy_workflows(tenant_id,client_id,customer_id,ticket_id,workflow_key,alert_key,state,version,summary,started_at,updated_at)
+        VALUES(1,1,?,?,?,'alert:41500','working',1,'Historical row',?,?)")->execute([$base['customer_id'],$id,ww_key(41501),$now,$now]);
+    $missing = array_replace($base,['workflow_key'=>ww_key(41501),'alert_key'=>'alert:41500']);
+    ww_self_refused($pdo,$settings,ww_self_request($missing,41502,time()),'ticket_touched','missing claim receipt');
+
+    foreach (['system','assignee'] as $i=>$issuer) {
+        $seed = 41600+$i*20;
+        [$local,$resume,$status] = ww_human_case($pdo,$settings,$base,$seed);
+        if ($issuer==='system') {
+            $at = ww_handoff_time($pdo,1,$local)+21600;
+            $takeback = ww_takeback($status,2,$seed+10,1,$at);
+            ww_send_at($pdo,$settings,$takeback,$at);
+            $resume['grant_key'] = $takeback['grant_key'];
+        } else {
+            westy_workflow_grant_action($pdo,1,1,$local);
+        }
+        $working = ww_send($pdo,$settings,$resume);
+        $continued = array_replace($base,['workflow_key'=>$status['workflow_key'],'alert_key'=>$status['alert_key']]);
+        $closed = ww_self_send($pdo,$settings,ww_self_request($continued,$seed+12,time(),$working['version']));
+        ww_check($closed['state']==='closed_self_recovered' && $closed['version']===4,"consumed $issuer grant and Westy's system messages permit self-recovery");
+    }
+
+    // A merge after the original claim but before handoff allows takeback, then prevents self-recovery.
+    $handoff = time()-7*3600;
+    [$id,,$fresh] = ww_past_handoff($pdo,$base,$v2status,41700,$handoff);
+    $pdo->prepare("INSERT INTO tickets(tenant_id,client_id,status,merged_into_id,resolved_at) VALUES(1,1,'resolved',?,?)")
+        ->execute([$id,gmdate('Y-m-d H:i:s',$handoff-30)]);
+    $takeback = ww_takeback($fresh,2,41710,1,$handoff+21600);
+    ww_send_at($pdo,$settings,$takeback,$handoff+21600);
+    $resume = array_replace($fresh,['action'=>'resume','event_key'=>ww_key(41712),'expected_version'=>2,'grant_key'=>$takeback['grant_key'],
+        'continuation_key'=>ww_key(41713),'summary'=>'Prior commands were not dispatched.']);
+    ww_send($pdo,$settings,$resume);
+    $continued = array_replace($base,['workflow_key'=>$fresh['workflow_key'],'alert_key'=>$fresh['alert_key']]);
+    ww_self_refused($pdo,$settings,ww_self_request($continued,41714,time(),3),'ticket_touched','merge before handoff but after claim');
+}
+
 /** The same receiver scenarios run against SQLite and the actual migrated MySQL tables. */
 function ww_no_action_cases(PDO $pdo, array $settings, array $base): array {
     $claim = array_replace($base, ['event_key'=>ww_key(8100),'workflow_key'=>ww_key(8101),'alert_key'=>'alert:8102']);
@@ -794,5 +1112,16 @@ if (!$mysql) {
         $parsed = westy_device_ownership_request(json_encode($request,JSON_THROW_ON_ERROR));
         return westy_device_ownership_receive($pdo,$settings,$parsed);
     });
+    ww_prior_replies($pdo,$settings,$p,$v2status);
+    ww_self_envelope($p,$v2status);
+    ww_self_unavailable($pdo,$settings,$p);
+    $pdo->sqliteCreateFunction('westy_close_self_recovered_schema_health', static fn():int=>0, 0);
+    ww_self_unavailable($pdo,$settings,$p);
+    $pdo->sqliteCreateFunction('westy_close_self_recovered_schema_health', static fn():int=>1, 0);
+    $pdo->exec("CREATE TRIGGER self_recovered_staff_takeover BEFORE UPDATE OF state ON westy_workflows
+        WHEN OLD.state='closed_self_recovered' AND NEW.state='human_owned'
+        BEGIN SELECT RAISE(IGNORE); END");
+    ww_self_cases($pdo,$settings,$p,$v2status);
+    ww_self_conflicts($pdo,$settings,$p,$v2status);
 }
 echo 'PASS ' . $checks . ' Westy workflow checks (' . $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) . ").\n";
