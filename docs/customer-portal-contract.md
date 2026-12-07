@@ -3,6 +3,16 @@
 The Support Requests list supports [subject/number search, status filtering and
 bounded paging](portal-request-search.md) within its existing visibility boundary.
 
+**Staff reply email for portal requests (release pending).** Each new request stores the
+requester's verified sign-in email on its immutable attribution row when the address can
+receive mail. Older requests and sessions without an email keep NULL. A public staff reply
+goes to the ticket's mailable contact first. Otherwise the requester gets one email if the
+ticket still belongs to its original tenant and client, that client has an active portal
+binding, and `portal.requester_reply_email` is true (the default). Switching it off affects
+delivery only. Membership is checked at sign-in, so an individual removed later can still
+receive replies to their own request while that client binding is active. Internal notes
+stay with staff. Resolution emails and surveys still require a mailable contact.
+
 **Settings/access privacy change (deployed October 21, 2026; signed-in acceptance pending):**
 [The settings and requester privacy release record](settings-access-release.md)
 records production source `4021f4507f4727259d0c67ae2a99ba5beaf97400`, deployed at
@@ -434,6 +444,16 @@ The confidential authorization-code flow is the maintained `oidc_v1` contract:
   A forged post from another site arrives without the portal cookie, so it takes
   that route too: the portal session and cookie stay, and the customer loses
   only their 8 West ID sign-in, as any link to that address already costs them.
+
+The portal logs a refused callback as `callback_denied reason=<code> type=<class>`.
+Customer selection uses the same fields on `customer_access_failed`. A local refusal
+uses `entitlement_missing` for the missing product, `role_unavailable` for an unknown
+role, `no_customer_access` for an account without a customer grant, `no_binding` for a
+missing active binding, or `binding_changed` if the binding changes during sign-in.
+`access_unavailable` means a customer choice could no longer be confirmed.
+`selection_invalid` means the submitted selection was invalid. A missing or malformed
+local code becomes `local_policy_rejected`. These entries contain only the code and
+exception class. The customer sees the usual sign-in or customer-selection error page.
 
 The kit validates the broader suite role vocabulary because other applications
 use it. Safeharbor then applies the closed four-role customer gate above.

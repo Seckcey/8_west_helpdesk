@@ -15,6 +15,7 @@
 declare(strict_types=1);
 require_once __DIR__ . '/sql_file.php';
 require_once __DIR__ . '/westy_time_race.php';
+require_once __DIR__ . '/../lib/portal_data.php';
 
 if (PHP_SAPI !== 'cli' || getenv('SAFEHARBOR_TICKET_ACTION_TEST_DISPOSABLE_SERVER') !== '1') exit(2);
 $host = getenv('SAFEHARBOR_TICKET_ACTION_TEST_HOST') ?: '127.0.0.1';
@@ -69,11 +70,14 @@ try {
         [7009, 1, 11, 31, 'Old survey', 'email', 'open'],
         [7010, 1, 11, 31, 'Undo came late', 'email', 'open'],
         [7011, 1, 11, 33, 'Contact of another client', 'email', 'open'],   // same tenant, but the contact is Bayside Realty's
+        [7012, 1, 11, null, 'Older portal request', 'portal', 'open'],
         [8001, 2, 21, null, 'Another tenant', 'email', 'open'],
     ] as $row) {
         $t->execute($row);
     }
-    $pdo->exec("INSERT INTO portal_ticket_requesters (ticket_id, tenant_id, client_id, subject, identity_tenant_slug) VALUES (7007, 1, 11, 't1u5', 'synthetic-one')");
+    $pdo->exec("INSERT INTO portal_ticket_requesters (ticket_id, tenant_id, client_id, subject, identity_tenant_slug, requester_email)
+        VALUES (7007, 1, 11, 't1u5', 'synthetic-one', 'priya@example.test'), (7012, 1, 11, 't1u6', 'synthetic-one', NULL)");
+    $portalBinding = portal_prepare_binding($pdo, 'synthetic-one', 1, 11, 101, 'Prepared for the portal reply fixture.');
     $pdo->exec("INSERT INTO messages (ticket_id, author_name, kind, body) VALUES (7007, 'Priya Anand', 'client', 'The front desk cannot print.')");
     $pdo->exec("INSERT INTO messages (ticket_id, author_name, kind, body) VALUES (7006, 'Dana Whitfield', 'client', 'First message'), (7006, 'Dana Whitfield', 'client', 'Second message')");
     $firstOn7006 = (int)$pdo->query('SELECT MIN(id) FROM messages WHERE ticket_id = 7006')->fetchColumn();
@@ -452,6 +456,33 @@ try {
     $send(102, 7007, ['reply' => 'We are on it.']);
     $send(102, 7003, ['reply' => 'Acknowledged.']);
     $check($mail(7007) === [] && $mail(7003) === [] && $ticket(7007)['status'] === 'in_progress', 'a portal request and a machine contact get no reply email');
+
+    $portalSend = static function (int $id, ?string $recipient, string $case, string $mode = 'reply') use ($pdo, $send, $mail, $check): void {
+        $before = count($mail($id));
+        $response = $send(102, $id, ['reply'=>$case, 'mode'=>$mode]);
+        $saved = $pdo->prepare('SELECT COUNT(*) FROM messages WHERE ticket_id=? AND kind=? AND body=?');
+        $saved->execute([$id, $mode === 'note' ? 'note' : 'tech', $case]);
+        $newMail = array_slice($mail($id), $before);
+        $check($response['status'] === 302 && (int)$saved->fetchColumn() === 1
+            && array_column($newMail, 'to_addr') === ($recipient === null ? [] : [$recipient])
+            && ($recipient === null || str_starts_with($newMail[0]['subject'], "[#{$id}] ")), $case);
+    };
+    portal_transition_binding($pdo, (int)$portalBinding['id'], 'synthetic-one', 1, 11, 101, 'active', 'Portal reply fixture enabled.');
+    $portalSend(7007, 'priya@example.test', 'A public reply emails the portal requester once.');
+    $portalSend(7007, null, 'An internal note stays on the ticket.', 'note');
+    $portalSend(7012, null, 'A request with no stored email still saves its reply.');
+    $pdo->exec('UPDATE tickets SET contact_id=31 WHERE tenant_id=1 AND id=7007');
+    $portalSend(7007, 'dana@example.test', 'An attached contact receives the only email.');
+    $pdo->exec('UPDATE tickets SET contact_id=32 WHERE tenant_id=1 AND id=7007');
+    $portalSend(7007, 'priya@example.test', 'A machine contact leaves delivery to the requester.');
+    $pdo->exec('UPDATE tickets SET contact_id=NULL WHERE tenant_id=1 AND id=7007');
+    portal_transition_binding($pdo, (int)$portalBinding['id'], 'synthetic-one', 1, 11, 101, 'disabled', 'Portal reply fixture disabled.');
+    $portalSend(7007, null, 'Turning off this customer binding stops requester mail.');
+    portal_transition_binding($pdo, (int)$portalBinding['id'], 'synthetic-one', 1, 11, 101, 'active', 'Original client active for the move.');
+    $destination = portal_prepare_binding($pdo, 'synthetic-bayside', 1, 12, 101, 'Second client for the move.');
+    portal_transition_binding($pdo, (int)$destination['id'], 'synthetic-bayside', 1, 12, 101, 'active', 'Destination also has portal access.');
+    $pdo->exec('UPDATE tickets SET client_id=12 WHERE tenant_id=1 AND id=7007');
+    $portalSend(7007, null, 'Moving the ticket to another active client stops mail to its original requester.');
 
     // ---- the same promises under an account that may not remove any row ----
     $address = $limitedAddress;

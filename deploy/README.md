@@ -156,3 +156,12 @@ rollback is insufficient. Preserve `portal.enabled=false` in the server-only
 config across migration, deployment and automatic inverse, and reopen only the
 reviewed privacy-compatible source after protected approval and acceptance.
 Keep all attribution and audit history; no database restore/delete rollback.
+
+With v1 installed, apply the nullable requester email column for staff replies:
+
+```bash
+bash deploy/deploy.sh --migrate app/db/migrations/portal_ticket_requesters_v2.sql
+```
+
+Existing requests keep a NULL email. The previous writer can still insert its original
+columns after v2, so a source rollback can leave the column in place.

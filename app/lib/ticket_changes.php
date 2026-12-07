@@ -42,6 +42,15 @@ function ticket_machine_address(string $email): bool
     return preg_match('/^(mailer-daemon|postmaster|no-?reply|donotreply|bounce[s]?|autoreply)@/i', $email) === 1;
 }
 
+/** Apply the same address checks when a requester is recorded and when a reply is sent. */
+function ticket_requester_address(mixed $value): ?string
+{
+    if (! is_string($value)) return null;
+    $email = trim($value);
+    return strlen($email) <= 320 && filter_var($email, FILTER_VALIDATE_EMAIL) !== false
+        && ! ticket_machine_address($email) ? $email : null;
+}
+
 function ticket_first_name(string $name): string
 {
     return explode(' ', trim($name))[0];
@@ -87,22 +96,42 @@ function ticket_mail_contact(array $ticket): ?array
     return $contact !== null && $contact['mail'] === 'yes' ? $contact : null;
 }
 
+/** A requester can receive replies only while the ticket still belongs to their active client. */
+function ticket_requester_recipient(array $ticket): ?string
+{
+    try {
+        if (cfg('portal.requester_reply_email', true) !== true) return null;
+        $q = db()->prepare(
+            "SELECT r.requester_email
+               FROM portal_ticket_requesters r
+               JOIN tickets t ON t.id = r.ticket_id AND t.tenant_id = r.tenant_id AND t.client_id = r.client_id
+               JOIN customer_portal_bindings b ON b.tenant_id = r.tenant_id AND b.client_id = r.client_id
+              WHERE r.ticket_id = ? AND r.tenant_id = ? AND r.client_id = ? AND b.status = 'active'"
+        );
+        $q->execute([(int)$ticket['id'], (int)$ticket['tenant_id'], (int)$ticket['client_id']]);
+        return ticket_requester_address($q->fetchColumn());
+    } catch (Throwable) {
+        return null;
+    }
+}
+
 /**
  * Who sees a technician's reply on this ticket, and how:
  *   email      a contact whose address can receive mail;
- *   portal     the request was opened in the portal, so it has no contact and no mail is sent;
+ *   portal_email  the requester sees the reply in the portal and gets it by email;
+ *   portal     the requester sees the reply in the portal only;
  *   unmailable a contact whose address is a machine's (never written to);
  *   no_address a contact with no address;
  *   none       nobody is attached.
  * ticket.php uses the same answer to decide whether to queue the reply email.
  *
- * @return array{via:string,first_name:string,contact:?array}  contact is set only for "email"
+ * @return array{via:string,first_name:string,contact:?array,recipient:?string}  contact is set only for "email"
  */
 function ticket_reply_audience(array $ticket): array
 {
     $contact = ticket_contact($ticket);
     if ($contact !== null && $contact['mail'] === 'yes') {
-        return ['via' => 'email', 'first_name' => $contact['first_name'], 'contact' => $contact];
+        return ['via' => 'email', 'first_name' => $contact['first_name'], 'contact' => $contact, 'recipient' => $contact['email']];
     }
     $q = db()->prepare('SELECT 1 FROM portal_ticket_requesters WHERE ticket_id = ? AND tenant_id = ?');
     $q->execute([(int)$ticket['id'], (int)$ticket['tenant_id']]);
@@ -116,12 +145,15 @@ function ticket_reply_audience(array $ticket): array
               ORDER BY m.id ASC LIMIT 1"
         );
         $nq->execute([(int)$ticket['id'], (int)$ticket['tenant_id']]);
-        return ['via' => 'portal', 'first_name' => ticket_first_name((string)$nq->fetchColumn()), 'contact' => null];
+        $recipient = ticket_requester_recipient($ticket);
+        return ['via' => $recipient === null ? 'portal' : 'portal_email', 'first_name' => ticket_first_name((string)$nq->fetchColumn()),
+            'contact' => null, 'recipient' => $recipient];
     }
     if ($contact !== null) {
-        return ['via' => $contact['mail'] === 'machine' ? 'unmailable' : 'no_address', 'first_name' => $contact['first_name'], 'contact' => null];
+        return ['via' => $contact['mail'] === 'machine' ? 'unmailable' : 'no_address', 'first_name' => $contact['first_name'],
+            'contact' => null, 'recipient' => null];
     }
-    return ['via' => 'none', 'first_name' => '', 'contact' => null];
+    return ['via' => 'none', 'first_name' => '', 'contact' => null, 'recipient' => null];
 }
 
 /**
@@ -135,6 +167,7 @@ function ticket_reply_hint(array $audience): string
     $name = $audience['first_name'];
     return match ($audience['via']) {
         'email' => ($name !== '' ? $name : 'The customer') . ' gets this by email.',
+        'portal_email' => ($name !== '' ? $name : 'The customer') . ' gets this by email and sees it in the portal.',
         'portal' => ($name !== '' ? $name : 'The customer') . ' sees this in the portal. No email is sent.',
         'unmailable' => ($name !== '' ? $name . '\'s' : 'The contact\'s') . ' address cannot receive mail, so no email is sent. This reply is saved on the ticket only.',
         'no_address' => ($name !== '' ? $name : 'The contact') . ' has no email address, so no email is sent. This reply is saved on the ticket only.',

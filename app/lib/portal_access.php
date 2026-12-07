@@ -193,9 +193,9 @@ function portal_access_select_for_pairing(PDO $pdo,array $principal,string $pair
 function portal_access_select_choice(PDO $pdo,array $principal,array $choice,?callable $transport=null): array
 {
     if(!portal_access_shape($choice,$principal) || portal_access_resolve($principal,$choice,$transport,true)['item']!=$choice)
-        throw new PortalAuthenticationRejectedException('This customer access is no longer available.');
+        throw new PortalAuthenticationRejectedException('This customer access is no longer available.', 'access_unavailable');
     $b=portal_access_local_binding($pdo,$choice);
-    if(!is_array($b))throw new PortalAuthenticationRejectedException('This customer access is no longer available.');
+    if(!is_array($b))throw new PortalAuthenticationRejectedException('This customer access is no longer available.', 'access_unavailable');
     return portal_access_install($principal,$b,$choice);
 }
 
@@ -204,12 +204,12 @@ function portal_access_select(PDO $pdo,array $principal,string $reference,int $g
     $selected=null;
     foreach(portal_access_choices($pdo,$principal,$transport) as $choice)
         if($choice['access']['access']['reference']===$reference && $choice['access']['access']['generation']===$generation)$selected=$choice;
-    if($selected===null)throw new PortalAuthenticationRejectedException('This customer access is no longer available.');
+    if($selected===null)throw new PortalAuthenticationRejectedException('This customer access is no longer available.', 'access_unavailable');
     // Choosing a customer is a use: Milepost audits it when the access is automatic. A refusal
     // (or a failed audit) refuses the choice. This needs a Milepost that knows the audited recheck.
     try{$resolved=portal_access_resolve($principal,$selected['access'],$transport,true);}
-    catch(PortalDevicesException){throw new PortalAuthenticationRejectedException('This customer access is no longer available.');}
-    if($resolved['item']!=$selected['access'])throw new PortalAuthenticationRejectedException('This customer access is no longer available.');
+    catch(PortalDevicesException){throw new PortalAuthenticationRejectedException('This customer access is no longer available.', 'access_unavailable');}
+    if($resolved['item']!=$selected['access'])throw new PortalAuthenticationRejectedException('This customer access is no longer available.', 'access_unavailable');
     return portal_access_install($principal,$selected['binding'],$selected['access']);
 }
 

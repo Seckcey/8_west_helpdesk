@@ -25,6 +25,8 @@ if (!is_file(__DIR__ . '/../config/config.php')) {
 
 require_once __DIR__ . '/../lib/bootstrap.php';
 require_once __DIR__ . '/../lib/intake.php';
+require_once __DIR__ . '/../lib/portal_data.php';
+require_once __DIR__ . '/../lib/ticket_changes.php';
 require_once __DIR__ . '/sql_file.php';
 
 // Point the shared connection at the scratch database before the first db() call.
@@ -82,11 +84,12 @@ function ticket_count(): int
 }
 
 /* 1. Machine senders and bounce subjects are recognised. */
-foreach ([
+$machineSenders = [
     'mailer-daemon@remote.example', 'MAILER-DAEMON@remote.example', 'postmaster@remote.example',
     'noreply@remote.example', 'no-reply@remote.example', 'donotreply@remote.example',
     'bounce@remote.example', 'bounces@remote.example', 'autoreply@remote.example',
-] as $sender) {
+];
+foreach ($machineSenders as $sender) {
     check("{$sender} counts as a machine sender", intake_is_auto_mail($sender, 'Hello'));
 }
 foreach ([
@@ -139,7 +142,37 @@ foreach (['mailer-daemon@remote.example', 'POSTMASTER@remote.example', 'no-reply
 mail_notify_reply($ticket, 'ada@client.example', 'Tech', 'Try turning it off and on again.');
 check('a reply to the real contact is mailed', mail_to('ada@client.example') === 2);
 
-/* 6. Nothing anywhere in the queue is addressed to a machine sender. */
+/* 6. Recheck the immutable portal requester at send time, even for an address inserted directly. */
+$pdo = db();
+$pdo->exec("INSERT INTO users (id,tenant_id,email,password_hash,full_name,initials,role,is_active)
+    VALUES (71,1,'owner@example.test','','Test Owner','TO','owner',1)");
+$binding = portal_prepare_binding($pdo, 'test-client', 1, 1, 71, 'Test requester delivery.');
+portal_transition_binding($pdo, (int)$binding['id'], 'test-client', 1, 1, 71, 'active', 'Enable requester delivery test.');
+$portalTicket = $pdo->prepare("INSERT INTO tickets (tenant_id,client_id,subject,channel,sla_due_at)
+    VALUES (1,1,'Portal help','portal',UTC_TIMESTAMP())");
+$requester = $pdo->prepare("INSERT INTO portal_ticket_requesters (ticket_id,tenant_id,client_id,subject,identity_tenant_slug,requester_email)
+    VALUES (?,1,1,'t1u5','test-client',?)");
+$person = 'requester@example.test';
+foreach ([...$machineSenders, 'bad address', $person] as $address) {
+    $portalTicket->execute();
+    $id = (int)$pdo->lastInsertId();
+    $requester->execute([$id, $address]);
+    $row = ['id'=>$id, 'tenant_id'=>1, 'client_id'=>1, 'contact_id'=>null, 'subject'=>'Portal help'];
+    $audience = ticket_reply_audience($row);
+    $expected = $address === $person ? $person : null;
+    check("the stored address selects the correct audience for {$address}",
+        array_key_exists('recipient', $audience) && $audience['recipient'] === $expected
+        && $audience['contact'] === null && $audience['via'] === ($expected === null ? 'portal' : 'portal_email'));
+    $before = mail_count();
+    if ($audience['recipient'] !== null) mail_notify_reply($row, $audience['recipient'], 'Tech', 'Your portal reply.');
+    check("the queue receives only the intended reply for {$address}",
+        mail_count() === $before + ($expected === null ? 0 : 1) && mail_to($address) === ($expected === null ? 0 : 1));
+}
+$CONFIG['portal']['requester_reply_email'] = false;
+$off = ticket_reply_audience($row);
+check('switching off requester mail leaves the reply in the portal', $off['via'] === 'portal' && $off['recipient'] === null);
+
+/* 7. Nothing anywhere in the queue is addressed to a machine sender. */
 $addresses = db()->query('SELECT to_addr FROM mail_queue')->fetchAll(PDO::FETCH_COLUMN);
 check('the queue holds no mail to a machine sender',
     array_filter($addresses, static fn(string $to): bool => intake_is_auto_mail($to, '')) === []);

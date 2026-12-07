@@ -657,6 +657,25 @@ function portal_role_can_write_tickets(string $role): bool
     return in_array($role, PORTAL_TICKET_WRITE_ROLES, true);
 }
 
+/** Both sign-in paths carry these verified contact details for requests the person opens. */
+function portal_requester_profile(EightWest\Id\Identity $identity): array
+{
+    return ['display_name' => $identity->name, 'email' => $identity->email];
+}
+
+function portal_requester_email(?array $identity): ?string
+{
+    $email = $identity['email'] ?? null;
+    if (! is_string($email)) return null;
+    require_once __DIR__ . '/utf8.php';
+    require_once __DIR__ . '/ticket_changes.php';
+    try {
+        return ticket_requester_address(utf8_clean($email));
+    } catch (Throwable) {
+        return null; // Saving the request does not depend on a usable reply address.
+    }
+}
+
 function portal_text_length(string $value): int
 {
     return function_exists('mb_strlen') ? mb_strlen($value, 'UTF-8') : strlen($value);
@@ -864,8 +883,9 @@ function portal_create_ticket(
         ]);
         $ticketId = (int)$pdo->lastInsertId();
         $requester = $pdo->prepare('INSERT INTO portal_ticket_requesters
-            (ticket_id, tenant_id, client_id, subject, identity_tenant_slug) VALUES (?, ?, ?, ?, ?)');
-        $requester->execute([$ticketId, $tenantId, $clientId, $identity['subject'], $identity['identity_tenant_slug']]);
+            (ticket_id, tenant_id, client_id, subject, identity_tenant_slug, requester_email) VALUES (?, ?, ?, ?, ?, ?)');
+        $requester->execute([$ticketId, $tenantId, $clientId, $identity['subject'],
+            $identity['identity_tenant_slug'], portal_requester_email($identity)]);
         $message = $pdo->prepare(
             "INSERT INTO messages (ticket_id, author_name, kind, body)
              VALUES (:ticket_id, :author_name, 'client', :body)"

@@ -26,12 +26,12 @@ function cfg(string $key, mixed $default = null): mixed
 require_once __DIR__ . '/../lib/portal_data.php';
 require_once __DIR__ . '/../lib/portal_auth.php';
 
-function portal_mysql_identity(string $role = 'client_owner', string $tenant = 'acme-id'): EightWest\Id\Identity
+function portal_mysql_identity(string $role = 'client_owner', string $tenant = 'acme-id', array $products = ['safeharbor']): EightWest\Id\Identity
 {
     return new EightWest\Id\Identity(
         subject: 't9u4', email: 'customer@example.test', name: 'Synthetic Customer',
-        tenant: $tenant, tenantId: '9', sessionVersion: '1.1', products: ['safeharbor'],
-        role: $role, capabilityRole: EightWest\Id\KNOWN_ROLES[$role], theme: 'system',
+        tenant: $tenant, tenantId: '9', sessionVersion: '1.1', products: $products,
+        role: $role, capabilityRole: EightWest\Id\KNOWN_ROLES[$role] ?? 'viewer', theme: 'system',
         avatar: null, preferences: [], mfaEnrolled: true, mfaAuthenticated: true,
         mfaTime: time(), authenticationTime: time(), authenticationMethods: ['pwd', 'otp'],
         authenticationPolicy: 'suite-mfa-v1', mfaPolicy: new EightWest\Id\MfaPolicyResult(true, 'compliant'),
@@ -80,12 +80,13 @@ function portal_mysql_check(string $name, bool $condition): void
     echo "FAIL {$checks} - {$name}\n";
 }
 
-function portal_mysql_expect(string $name, string $class, callable $operation): void
+function portal_mysql_expect(string $name, string $class, callable $operation, ?string $reason = null): void
 {
     try {
         $operation();
     } catch (Throwable $error) {
-        portal_mysql_check($name, $error instanceof $class);
+        portal_mysql_check($name, $error instanceof $class
+            && ($reason === null || portal_callback_failure_reason($error) === $reason));
         return;
     }
     portal_mysql_check($name, false);
@@ -160,6 +161,17 @@ portal_mysql_check('fresh schema creates portal tables',
     )->fetchColumn() === 2);
 portal_mysql_check('fresh schema creates no customer mapping',
     (int)$pdo->query('SELECT COUNT(*) FROM customer_portal_bindings')->fetchColumn() === 0);
+
+$requesterMigration = __DIR__ . '/../db/migrations/portal_ticket_requesters_v1.sql';
+$requesterEmailMigration = __DIR__ . '/../db/migrations/portal_ticket_requesters_v2.sql';
+// Exercise the actual six-column upgrade before any ticket fixtures are created.
+$pdo->exec('ALTER TABLE portal_ticket_requesters DROP COLUMN requester_email');
+portal_execute_sql_file($pdo, $requesterMigration);
+portal_execute_sql_file($pdo, $requesterEmailMigration);
+portal_mysql_check('v2 adds one optional utf8mb4 requester address to the original schema',
+    (int)$pdo->query("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE()
+        AND table_name = 'portal_ticket_requesters' AND column_name = 'requester_email'
+        AND column_type = 'varchar(320)' AND is_nullable = 'YES' AND character_set_name = 'utf8mb4'")->fetchColumn() === 1);
 
 $migration = __DIR__ . '/../db/migrations/012_customer_portal.sql';
 portal_execute_sql_file($pdo, $migration);
@@ -262,14 +274,38 @@ foreach (PORTAL_CLIENT_ROLES as $role) {
         && ! isset($_COOKIE[PORTAL_LOGIN_GUARD_COOKIE]) && portal_csrf_valid(portal_csrf_token()));
     portal_mysql_check("{$role} existing session is reused after fresh checks",
         portal_authenticated_context($pdo, static fn() => false)['identity'] === $identity);
+    portal_mysql_check("{$role} binding session retains the verified address",
+        ($context['identity']['email'] ?? null) === 'customer@example.test');
 }
+$customerId = '00000000-0000-4000-8000-000000000011';
+$pdo->prepare("INSERT INTO suite_customer_sync_bindings
+    (tenant_id,client_id,customer_id,source_version,display_name,status,last_event_id,last_occurred_at,last_request_sha256)
+    VALUES (1,11,?,1,'Acme Company','active',?,UTC_TIMESTAMP(),?)")
+    ->execute([$customerId, '00000000-0000-4000-8000-000000000012', str_repeat('a', 64)]);
+$choice = ['provider_slug'=>'provider-one', 'customer_id'=>$customerId, 'identity_tenant_slug'=>'acme-id', 'role'=>'client_staff',
+    'access'=>['reference'=>str_repeat('a', 32), 'generation'=>1, 'identity_tenant_slug'=>'provider-one', 'identity_role'=>'tech']];
+$grant = static function (string $url, string $body) use ($choice): array {
+    $request = json_decode($body, true, 16, JSON_THROW_ON_ERROR);
+    portal_mysql_check('customer access service receives no requester email', !str_contains($body, 'customer@example.test'));
+    $result = $request['action'] === 'access_list' ? ['items'=>[$choice]] : ['item'=>$choice, 'automatic'=>false];
+    return ['status'=>200, 'body'=>json_encode(['contract'=>PORTAL_DEVICES_CONTEXT, 'ok'=>true, 'result'=>$result], JSON_THROW_ON_ERROR)];
+};
+$member = portal_establish_identity($pdo, portal_mysql_identity('tech', 'provider-one'), null, '/portal/', $grant);
+portal_mysql_check('selected membership session retains the verified address',
+    $member === portal_local_identity() && ($member['email'] ?? null) === 'customer@example.test'
+    && $member['client_id'] === 11 && portal_customer_role($member) === 'client_staff');
 $noAccess = static fn(): array => ['status'=>200,'body'=>json_encode(['contract'=>PORTAL_DEVICES_CONTEXT,'ok'=>true,'result'=>['items'=>[]]])];
 foreach (['owner', 'admin', 'tech', 'msp_owner', 'msp_viewer'] as $role) {
     portal_mysql_expect("{$role} without an explicit grant cannot establish a customer session", PortalAuthenticationRejectedException::class,
-        fn() => portal_establish_identity($pdo, portal_mysql_identity($role), null, '/portal/', $noAccess));
+        fn() => portal_establish_identity($pdo, portal_mysql_identity($role), null, '/portal/', $noAccess), 'no_customer_access');
 }
+// This identity has the same verified email as the successful sign-ins above.
 portal_mysql_expect('unbound tenant cannot establish a customer session', PortalAuthenticationRejectedException::class,
-    fn() => portal_establish_identity($pdo, portal_mysql_identity('client_owner', 'unbound-id')));
+    fn() => portal_establish_identity($pdo, portal_mysql_identity('client_owner', 'unbound-id')), 'no_binding');
+portal_mysql_expect('identity without the Safeharbor entitlement cannot establish a session', PortalAuthenticationRejectedException::class,
+    fn() => portal_establish_identity($pdo, portal_mysql_identity(products: ['milepost'])), 'entitlement_missing');
+portal_mysql_expect('identity with an unknown role cannot establish a session', PortalAuthenticationRejectedException::class,
+    fn() => portal_establish_identity($pdo, portal_mysql_identity('unknown_role')), 'role_unavailable');
 $_COOKIE[PORTAL_LOGIN_GUARD_COOKIE] = '1';
 portal_mysql_check('revocation destroys session but retains retry guard',
     portal_authenticated_context($pdo, static fn() => true) === null
@@ -325,8 +361,20 @@ $customerTicketId = portal_create_ticket(
     'Portal-created request',
     'high',
     'A customer needs help from the portal.',
-    portal_requester_test_identity(1, 11, 'client_owner'),
+    portal_establish_identity($pdo, portal_mysql_identity()),
 );
+$storedEmail = $pdo->prepare('SELECT requester_email FROM portal_ticket_requesters WHERE ticket_id=? AND tenant_id=1 AND client_id=11');
+$storedEmail->execute([$customerTicketId]);
+portal_mysql_check('the portal ticket stores the signed-in requester address',
+    $storedEmail->fetchColumn() === 'customer@example.test');
+foreach ([[], ['email'=>null], ['email'=>['person@example.test']], ['email'=>'not-an-address'],
+          ['email'=>str_repeat('a', 321)], ['email'=>'MAILER-DAEMON@example.test']] as $emailFields) {
+    $id = portal_create_ticket($pdo, 1, 11, 'client_owner', 'Acme Customer', 'Another request', 'normal',
+        'Created without a usable email.', portal_requester_test_identity(1, 11) + $emailFields);
+    $storedEmail->execute([$id]);
+    portal_mysql_check('a missing or unmailable address still creates an attributed ticket with a NULL email',
+        $storedEmail->fetchColumn() === null);
+}
 $customerTicket = $pdo->query(
     "SELECT tenant_id,client_id,status,priority,channel,assignee_id,contact_id,
             service_goal_target_id,auto_close_eligible
@@ -515,8 +563,18 @@ portal_mysql_check('malformed replay fails before dropping lifecycle guards',
 
 portal_requester_privacy_cases($pdo, 'portal_mysql_check', 'portal_mysql_expect');
 
-$requesterMigration = __DIR__.'/../db/migrations/portal_ticket_requesters_v1.sql';
+$pdo->exec("INSERT INTO tickets (tenant_id,client_id,subject,channel,sla_due_at) VALUES (1,11,'Prior writer','portal',UTC_TIMESTAMP())");
+$legacyTicket = (int)$pdo->lastInsertId();
+$pdo->prepare("INSERT INTO portal_ticket_requesters (ticket_id,tenant_id,client_id,subject,identity_tenant_slug)
+    VALUES (?,1,11,'t9u4','acme-id')")->execute([$legacyTicket]);
+$storedEmail->execute([$legacyTicket]);
+portal_mysql_check('a v1 writer can still insert an attribution with no email', $storedEmail->fetchColumn() === null);
 $requesterBefore = $pdo->query('SELECT * FROM portal_ticket_requesters ORDER BY ticket_id')->fetchAll();
+for ($replay = 1; $replay <= 2; $replay++) {
+    portal_execute_sql_file($pdo, $requesterEmailMigration);
+    portal_mysql_check("requester email replay {$replay} preserves every attribution and email",
+        $requesterBefore === $pdo->query('SELECT * FROM portal_ticket_requesters ORDER BY ticket_id')->fetchAll());
+}
 portal_execute_sql_file($pdo, $requesterMigration);
 portal_mysql_check('requester migration replays without changing attribution',
     $requesterBefore === $pdo->query('SELECT * FROM portal_ticket_requesters ORDER BY ticket_id')->fetchAll());

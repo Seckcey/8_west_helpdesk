@@ -203,11 +203,10 @@ if (!$summaryPost && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['repl
             } elseif ($before === 'open') {
                 ticket_change_status($ticket, 'in_progress', false);
             }
-            // notify the client contact by email — replies only, never notes. The composer's
-            // hint is built from the same answer, so it cannot promise an email that is not sent.
-            $replyContact = ticket_reply_audience($ticket)['contact'];
-            if ($replyContact !== null) {
-                mail_notify_reply($ticket, $replyContact['email'], $user['full_name'], $body);
+            // The composer and the mail queue use the same reply recipient.
+            $recipient = ticket_reply_audience($ticket)['recipient'];
+            if ($recipient !== null) {
+                mail_notify_reply($ticket, $recipient, $user['full_name'], $body);
             }
         }
     }
@@ -317,7 +316,7 @@ $contactName = $contact !== null ? $contact['name'] : '';
 $asker = ticket_asker(['contact_name' => $contactName, 'opener_name' => $ticket['opener_name'] ?? '', 'client_name' => $ticket['client_name']]);
 $railContact = $contact !== null && $contactName !== ''
     ? ['name' => $contactName, 'email' => $contact['email'], 'portal' => false]
-    : ($replyAudience['via'] === 'portal' && $asker !== '' ? ['name' => $asker, 'email' => '', 'portal' => true] : null);
+    : (in_array($replyAudience['via'], ['portal', 'portal_email'], true) && $asker !== '' ? ['name' => $asker, 'email' => '', 'portal' => true] : null);
 
 $suitePreferences = is_array($_SESSION['suite_preferences'] ?? null) ? $_SESSION['suite_preferences'] : suite_preferences_defaults();
 $timeZone = (string)($suitePreferences['time_zone'] ?? 'UTC');

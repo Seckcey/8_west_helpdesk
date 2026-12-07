@@ -149,6 +149,8 @@ return [
 
     'portal' => [
         'enabled'       => false,
+        // Email staff replies to eligible portal requesters. The verified address is stored even when this is off.
+        'requester_reply_email' => true,
         'issuer'        => 'https://id.8westit.com',
         'client_id'     => '',
         'client_secret' => '',
