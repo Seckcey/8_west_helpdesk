@@ -511,6 +511,100 @@ the mail provider accepted the message. If settings are missing or invalid,
 the list is hidden and clients with report history keep their card and stop
 control for any active schedule.
 
+### Hourly contact checks
+
+The worker never turns a report on. Only staff can enable a prepared schedule.
+With `managed_clients_enrollment_enabled=true`, the worker checks the tenants
+in `managed_clients_actors`. Each tenant needs an active owner or admin and a
+supported version 3 of `weekly-client-service-summary`. A tenant enrolled in
+the automatic provider lane is skipped. Each of these refusals counts as
+`tenant_refused`. Only active, operational non-master Milepost bindings are
+eligible. The binding supplies the customer UUID and the schedule key.
+
+Each run rotates the list in customer UUID order, starting at the UTC epoch
+hour modulo the number of eligible clients. The run has a budget of 60 probes
+and 240 seconds. It probes active non-canaries first. When that group alone
+fills the budget, the rotated window also gives waiting clients a turn.
+Before writing any removal, it finishes probing the window's active group.
+Once it probes three or more active non-canaries, at least one must return a
+verified `ok` in that run. Otherwise the run reports `suspicious` and writes
+nothing, including when ID returns a mix of `no_contact` and `unavailable`.
+For a group of one or two, a confirmed absence can still disable that client.
+An incomplete group defers removals. A smaller all-absent sample also defers
+removals when other active clients remain outside the window. If listing
+clients exhausts the time budget, the summary records one `deferred` count
+without a client line.
+
+| Schedule and ID response | Outcome | Schedule change |
+| --- | --- | --- |
+| Hand-listed canary | `hand_listed` | Keep the existing canary. |
+| Missing schedule, verified address | `prepared` | Prepare a disabled non-canary with a CLIENT contact snapshot. |
+| Unlisted canary, verified address, CLIENT scope | `adopted` | Disable if active, then prepare a disabled non-canary with the verified snapshot. |
+| Unlisted canary, verified address, other or missing scope | `scope_refused` | Keep the current version and its state. |
+| Non-canary last disabled as REMOVED, same address returns at an equal or higher version | `prepared` | Append a fresh disabled version and snapshot. |
+| Non-canary last disabled as CONFLICT, verified address matches the pin at an equal or higher version | `prepared` | Append a fresh disabled version and snapshot. Staff can turn it on again. |
+| Other non-canary, same address and equal or higher contact version | `unchanged` | Preserve the staff decision, including OFF. |
+| Non-canary, different address and higher version | `changed` | Disable if active, then prepare a disabled version with the new pin. |
+| Non-canary, lower version or same version with a different address | `conflict` | Disable if active. Keep the previous snapshot. |
+| Active non-canary, exact absence response, safety check passed | `removed` | Disable. |
+| Other schedule or no schedule, exact absence response | `no_address` | No write. |
+| Timeout, invalid signature, malformed reply, or any other unverified response | `unavailable` | No write. |
+| Evidence or current binding does not match the probed customer, source version or event | `mismatch` | No write. |
+| Removal safety check incomplete or time budget exhausted | `deferred` | Leave the schedule for another run. |
+| One client's database operation or transition fails | `error` | Continue with the next client. A committed disable stays OFF and the next run retries preparation. |
+
+`no_contact` requires HTTP 409 with exactly the two JSON members
+`{"ok":false,"error":"contact unavailable"}`. Verified contacts use the signed
+schema-2 response from 8 West ID. A disable and its following prepare have
+separate transactions. Enrollment writes schedule and contact records only.
+It creates no archives, deliveries, portal access or activation receipts.
+
+The CLI prints a JSON summary with outcome counts, the suspicious flag and
+counts by hashed exception class. Each following JSON line contains only the
+SHA-256 of the customer UUID and its outcome. A disabled or busy runner exits
+0, as does a clean run. A suspicious run, a refused tenant, a client error or
+a runner exception exits 1. The hourly cron logs under
+`safeharbor-managed-weekly-reports`. It sends TERM after 300 seconds and allows
+five more seconds before KILL. It logs a timeout at `user.err` and returns its
+status (124 or 137).
+
+### Release and rollback
+
+Run the PHP commands below from the deployed application directory.
+
+1. Merge and deploy each part with `bash deploy/deploy.sh`. These releases need
+   no migration. With default settings, check the usual `php cron/business_reports.php`
+   output and the existing Reports and client pages.
+2. Before changing settings, count latest-active schedules with `canary=0`
+   (expect zero). Count managed keys whose latest version is a canary outside
+   `schedule_keys`. Review their contact scopes and the planned moves to OFF.
+3. Confirm with Frank that Safeharbor should read weekly report contacts for
+   all of 8 West's managed customers and that `id_report_contacts.enabled` is
+   true in Safeharbor. Immediately before step 4's first manual run, change
+   8 West ID from `allowlist` to `report_contacts.managed_customer_scope = 'projected'`.
+4. Configure `managed_clients_actors` with `8west` and its active owner user
+   ID. Set `managed_clients_enrollment_enabled=true` and run
+   `php cron/managed_weekly_reports.php` once. Expect `prepared` for new
+   contacts and `no_address` for clients without one. Check that every new
+   schedule version is disabled, archive and delivery counts are unchanged,
+   and the Reports list shows clients awaiting an address.
+5. Have root install the hourly cron file as
+   `/etc/cron.d/safeharbor-managed-weekly-reports`, owned by root, mode 0644.
+6. Set `managed_clients_enabled=true` and `canary_only=false`. Run
+   `php cron/business_reports.php` by hand and read its output. Invalid report
+   settings can stop all reports.
+7. An owner or admin turns clients on individually. Preview one using
+   `php db/run_business_report.php --tenant-slug=8west --schedule-key=<key> --dry-run`.
+   On Wednesday, check `GENERATED=`, `SUBMITTED=` and `UNCERTAIN=` in the
+   `safeharbor-business-reports` log and check the last report on the Reports page.
+8. To roll back sending, set `managed_clients_enabled=false`. Hand-listed
+   canaries keep their existing rules. To pause contact checks as well, set
+   `managed_clients_enrollment_enabled=false`. If sending was off across a
+   Wednesday, turn each affected client OFF while the sending gate is closed.
+   Restore the sending gate, then turn desired clients ON individually to start
+   a fresh schedule period. Leaving the old active versions in place allows
+   one catch-up report per missed week.
+
 ## Operator workflow
 
 Run migrations only through the trigger-capable operator after a protected,

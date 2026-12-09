@@ -102,11 +102,20 @@ earlier commit as live. Run it again to step back one more deploy. To return to 
 
 ## Report schedule
 
-Business reports run from one cron file, `/etc/cron.d/safeharbor-business-reports` (its source is
+Business report generation and delivery run from `/etc/cron.d/safeharbor-business-reports` (its source is
 `deploy/safeharbor-business-reports.cron`). Rename it to `safeharbor-business-reports.disabled` to
 pause reports; rename it back to resume. A deploy pauses it by itself and waits for a running report.
 The old release record in `/var/lib/safeharbor-report-scheduler/releases/` belonged to the retired
 installer; nothing reads it any more, and root may delete that folder.
+
+After the first supervised managed-client enrollment run, root installs
+`deploy/safeharbor-managed-weekly-reports.cron` as
+`/etc/cron.d/safeharbor-managed-weekly-reports` (root:root, mode 0644).
+It checks weekly report addresses at minute 50 of each hour under the shared
+deployment lock. Read its output with `journalctl -t safeharbor-managed-weekly-reports`.
+Rename the file to `safeharbor-managed-weekly-reports.disabled` to pause it.
+The enrollment switch also defaults to off. The activation and rollback steps
+are in the [business reports contract](../docs/business-reports-contract.md#release-and-rollback).
 
 ## What the deploy never touches
 
