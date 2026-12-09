@@ -14,17 +14,20 @@
  *
  * If any required input is missing, the script names it and exits non-zero
  * before launching a browser or touching the network.
+ * Production sites are refused. Use a local or disposable test copy.
  *
  * Moving and resizing are NOT tested here — they live in the shared package
  * (Seckcey/8_west_westy) and are covered by westy-contract.test.mjs, which
  * needs no login. This probe is for "what is the target actually doing".
  */
-const BASE = process.env.SH_BASE || '';
+import { verificationTarget } from './verification-target.mjs';
+
+const targetInput = process.env.SH_BASE || '';
 const EMAIL = process.env.SH_EMAIL || '';
 const PASSWORD = process.env.SH_PASSWORD || '';
 const SHOT = process.env.SH_SHOT || '';
 
-const missing = [['SH_BASE', BASE], ['SH_EMAIL', EMAIL], ['SH_PASSWORD', PASSWORD]]
+const missing = [['SH_BASE', targetInput], ['SH_EMAIL', EMAIL], ['SH_PASSWORD', PASSWORD]]
   .filter(([, v]) => v.trim() === '').map(([k]) => k);
 if (missing.length) {
   console.error(
@@ -35,7 +38,13 @@ if (missing.length) {
   process.exit(2);
 }
 
-// Loaded only after the input check so a missing input fails fast and clearly.
+const { origin: BASE, error } = verificationTarget('SH_BASE', targetInput);
+if (error) {
+  console.error(error);
+  process.exit(2);
+}
+
+// Load Playwright only after all inputs pass validation.
 const { chromium } = await import('playwright');
 
 const browser = await chromium.launch();
