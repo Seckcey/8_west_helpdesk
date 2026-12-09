@@ -28,10 +28,22 @@ if (!$client) {
     exit;
 }
 
-// ---- contact add / remove ----
+// ---- staff changes for the loaded client ----
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_check();
     $action = $_POST['action'] ?? '';
+    if ($action === 'weekly_report') {
+        $clientId = (int)$client['id'];
+        $turn = $_POST['turn'] ?? '';
+        $expected = filter_var($_POST['expected_version'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        $code = 'refused';
+        if ($turn === 'off' || ($turn === 'on' && $expected !== false)) {
+            $result = managed_weekly_report_set(db(), tenant_id(), $clientId, (int)$user['id'], $turn === 'on', (int)$expected);
+            $code = $result['code'];
+        }
+        header('Location: ' . client_url($clientId) . '&wr=' . rawurlencode($code));
+        exit;
+    }
     if ($action === 'add_contact') {
         // The same insert the New ticket form uses for "Add a new contact" (lib/contacts.php).
         contact_add(db(), (int)$id, (string)($_POST['name'] ?? ''), (string)($_POST['email'] ?? ''));
@@ -130,6 +142,8 @@ $billingUrl = $operational['available'] && is_string($operational['billing_url']
 // Milepost's current directory, read for this request only. It describes, never changes, this client.
 $roster = $operational['available'] ? client_operational_roster(db(), $user) : ['available' => false];
 $current = $roster['available'] ? ($roster['customers'][(string)$operational['customer_id']] ?? null) : null;
+$weeklyState = managed_weekly_report_card_state(db(), tenant_id(), (int)$client['id']);
+$weeklyNotice = is_string($_GET['wr'] ?? null) ? $_GET['wr'] : '';
 
 page_top($user, $client['name'], 'clients');
 ?>
@@ -169,6 +183,7 @@ page_top($user, $client['name'], 'clients');
         </details>
       </div>
 
+<?php if ($weeklyState !== null) echo client_weekly_report_card($weeklyState, in_array($user['role'], ['owner', 'admin'], true), (int)$client['id'], csrf_field(), $weeklyNotice); ?>
       <div class="rail-label">Computers and invoices</div>
       <div class="card rail-list">
         <?php /* Each row opens the other app in a new tab: on this client where the link knows it, or at the

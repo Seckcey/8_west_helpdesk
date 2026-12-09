@@ -142,6 +142,44 @@ try {
     $x = $dom(client_contact_row(['id' => 62, 'name' => 'Dr. Priya Nair', 'email' => ''], 30, ''));
     client_page_check($x->query('//div[' . $has('rail-list-sub') . ']')->length === 0, 'a contact with no address shows no empty line');
 
+    $pin = 'staff&<pin>@example.test';
+    $weekly = ['state' => 'off', 'version_no' => 4, 'recipient_email' => $pin, 'other_active_keys' => 0,
+        'reason' => 'Changed <in ID>', 'changed_at' => '2026-11-10 12:00:00', 'changed_by' => 'Ana <Ruiz>',
+        'last_report' => ['period_end' => '2026-11-09 08:00:00', 'status' => 'submitted']];
+    $csrf = '<input type="hidden" name="csrf" value="synthetic">';
+    $card = static fn(array $changes = [], bool $canChange = true, string $notice = '') =>
+        client_weekly_report_card(array_replace($weekly, $changes), $canChange, 30, $csrf, $notice);
+    client_page_check($card(['state' => 'not_linked']) === '', 'unlinked client has no weekly card');
+    $x = $dom($card(['state' => 'not_set_up', 'recipient_email' => null, 'reason' => null, 'last_report' => null]));
+    client_page_check(str_contains($texts($x, '//body')[0], 'Not set up') && str_contains($texts($x, '//body')[0], '8 West ID')
+        && $x->query('//form')->length === 0, 'missing contact shows setup guidance');
+    $x = $dom($card());
+    $weeklyText = $texts($x, '//body')[0];
+    client_page_check(str_contains($weeklyText, 'Off') && str_contains($weeklyText, 'Sends to ' . $pin)
+        && str_contains($weeklyText, 'Changed <in ID>') && str_contains($weeklyText, 'Ana <Ruiz>')
+        && str_contains($weeklyText, '2026-11-09') && str_contains(strtolower($weeklyText), 'submitted')
+        && $x->query('//pin|//ruiz')->length === 0, 'card shows the pinned recipient, history and last report as text');
+    client_page_check($attrs($x, '//form[@method="post"]/@action') === ['/client.php?id=30']
+        && $attrs($x, '//form/input[@name="csrf"]/@value') === ['synthetic']
+        && $attrs($x, '//form/input[@name="action"]/@value') === ['weekly_report']
+        && $attrs($x, '//form/input[@name="turn"]/@value') === ['on']
+        && $attrs($x, '//form/input[@name="expected_version"]/@value') === ['4']
+        && str_contains($weeklyText, 'Wednesday'), 'ON includes the destination, weekday, version and CSRF field');
+    $x = $dom($card(['state' => 'on'], true, 'off'));
+    client_page_check($attrs($x, '//form/input[@name="turn"]/@value') === ['off']
+        && str_contains($texts($x, '//body')[0], managed_weekly_report_notice('off')), 'on state offers OFF and shows a fixed notice');
+    client_page_check($dom($card([], false))->query('//form')->length === 0
+        && $dom($card(['state' => 'on'], false))->query('//form')->length === 0, 'a tech can read both states without a switch');
+    client_page_check($dom($card(['configured' => false]))->query('//form')->length === 0
+        && $attrs($dom($card(['configured' => false, 'other_active_keys' => 1])), '//input[@name="turn"]/@value') === ['off'],
+        'unconfigured schedule history keeps stop available and hides ON');
+    $x = $dom($card([], true, 'stale'));
+    client_page_check($texts($x, '//*[' . $has('form-error') . ']') === [managed_weekly_report_notice('stale')]
+        && !str_contains($card([], true, '<unknown>'), 'unknown'), 'only fixed notices are rendered, with errors marked');
+    $historyWithAddresses = $card(['reason' => 'Replaced previous@example.test', 'changed_by' => 'Ana <staff@example.test>']);
+    client_page_check(!str_contains($historyWithAddresses, 'previous@example.test') && !str_contains($historyWithAddresses, 'staff@example.test')
+        && str_contains($texts($dom($historyWithAddresses), '//body')[0], 'Sends to ' . $pin), 'only the pinned address is displayed');
+
     echo "PASS: $checks client page checks\n";
 } catch (Throwable $error) {
     fwrite(STDERR, 'FAIL: ' . $error->getMessage() . "\n");

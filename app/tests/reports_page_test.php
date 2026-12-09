@@ -314,6 +314,35 @@ try {
     reports_check(!preg_match('/effective approved|decided tickets|append-only|correction slip|attainment|CSAT|\(30d\)|raw /i', $all)
         && $dom($all)->query('//*[@style][not(' . $has('avatar') . ')]')->length === 0, 'nothing is worded for an auditor, and the markup of the page itself carries no inline style');
 
+    $weekly = ['client_id' => 30, 'client_name' => 'Alpha <Dental>', 'state' => 'on', 'recipient_email' => 'a&b@example.test',
+        'changed_at' => '2026-11-10 12:00:00', 'changed_by' => 'Ana <Ruiz>', 'reason' => 'Enabled',
+        'last_report' => ['period_end' => '2026-11-09 08:00:00', 'status' => 'submitted']];
+    $weeklyRows = [$weekly, array_replace($weekly, ['client_id' => 31, 'client_name' => 'Beta', 'state' => 'off']),
+        array_replace($weekly, ['client_id' => 32, 'client_name' => 'Charlie', 'state' => 'not_set_up',
+            'recipient_email' => null, 'changed_at' => null, 'changed_by' => null, 'reason' => null, 'last_report' => null])];
+    $x = $dom(report_weekly_clients($weeklyRows));
+    reports_check(str_contains($texts($x, '//body')[0], '1 on, 1 off, 1 with no weekly report address.')
+        && $attrs($x, '//tbody/tr//a/@href') === ['/client.php?id=32', '/client.php?id=30', '/client.php?id=31']
+        && $texts($x, '//tbody/tr//a') === ['Charlie', 'Alpha <Dental>', 'Beta'], 'weekly counts and not-set-up clients first');
+    reports_check(str_contains($texts($x, '//tbody/tr[2]')[0], 'a&b@example.test')
+        && str_contains($texts($x, '//tbody/tr[2]')[0], 'Ana <Ruiz>')
+        && str_contains(strtolower($texts($x, '//tbody/tr[2]')[0]), 'submitted')
+        && $x->query('//dental|//ruiz')->length === 0, 'list escapes staff and client values and shows the pinned recipient and delivery state');
+    $withAddresses = report_weekly_clients([array_replace($weekly, ['client_name' => 'Alpha <contact@example.test>',
+        'reason' => 'Replaced previous@example.test', 'changed_by' => 'staff@example.test'])]);
+    reports_check(!str_contains($withAddresses, 'contact@example.test') && !str_contains($withAddresses, 'previous@example.test')
+        && !str_contains($withAddresses, 'staff@example.test') && str_contains($texts($dom($withAddresses), '//body')[0], 'a&b@example.test'),
+        'free-text names and history never expose a second address');
+    $weeklyDb = new PDO('sqlite::memory:');
+    $weeklyDb->prepare('CREATE TABLE tenants (id INTEGER, slug TEXT)')->execute();
+    $weeklyDb->prepare('INSERT INTO tenants VALUES (?,?)')->execute([1, 'one']);
+    reports_check(managed_weekly_report_list_for_staff($weeklyDb, 1, 'tech', ['managed_clients_actors' => ['one' => 101]]) === null
+        && managed_weekly_report_list_for_staff($weeklyDb, 1, 'owner', ['managed_clients_actors' => ['two' => 201]]) === null
+        && managed_weekly_report_list_for_staff($weeklyDb, 1, 'admin', ['managed_clients_actors' => null]) === null
+        && managed_weekly_report_list_for_staff($weeklyDb, 1, 'owner', []) === null, 'techs, unenrolled tenants and invalid or default settings skip the list query');
+    reports_check(str_contains($texts($dom(report_weekly_clients([])), '//body')[0], '0 on, 0 off, 0 with no weekly report address.'),
+        'an enrolled tenant with no clients sees its counts');
+
     echo "PASS: $checks reports page checks\n";
 } catch (Throwable $error) {
     fwrite(STDERR, 'FAIL: ' . $error->getMessage() . "\n");
