@@ -763,7 +763,7 @@ function portal_render_home(array $context, ?array $summary, ?array $devices, ?a
    <p class="portal-overview-problem" role="status">We can’t show your computers right now. Nothing about them has changed.</p>
    <a class="portal-overview-button" href="/portal/devices.php">Open Your devices</a>
    <?php elseif (($devices['items'] ?? []) === []): ?>
-   <p><?= $clientWide ? 'No computers are connected for ' . portal_h($client) . ' yet. Add a Windows computer from Your devices.' : 'No computers are assigned to you yet. Ask your business owner or administrator to add yours.' ?></p>
+   <p><?= $clientWide ? 'No computers are connected for ' . portal_h($client) . ' yet. Add a Windows computer from Your devices.' : 'No computers are connected for your business yet. Ask your business owner or administrator to add one.' ?></p>
    <a class="portal-overview-button" href="/portal/devices.php">Open Your devices</a>
    <?php else:
        $items = $devices['items'];

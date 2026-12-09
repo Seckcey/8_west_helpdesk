@@ -122,7 +122,7 @@ function portal_render_add_computer(array $context, bool $manage, ?array $downlo
     };
     ?>
   <section class="portal-device-setup portal-add-computer" id="add-computer" aria-labelledby="add-device-heading"><h2 id="add-device-heading">Add a computer</h2>
-  <?php if (!$manage): ?><p>Owners and admins can add computers. This page lists the computers assigned to your account.</p></section><?php return; endif; ?>
+  <?php if (!$manage): ?><p>Owners and admins can add computers. This page lists your business's computers.</p></section><?php return; endif; ?>
   <p>About five minutes on a Windows computer. You need to be an administrator on that computer.</p>
   <ol class="setup-steps">
    <?= $step(1, $download === null ? 'current' : 'done') ?><strong>Confirm</strong><?php if ($download !== null): ?><span class="sr-only"> (done)</span><p>You confirmed that this computer may be added.</p>
