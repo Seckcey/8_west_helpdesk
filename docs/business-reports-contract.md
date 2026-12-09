@@ -526,10 +526,14 @@ hour modulo the number of eligible clients. The run has a budget of 60 probes
 and 240 seconds. It probes active non-canaries first. When that group alone
 fills the budget, the rotated window also gives waiting clients a turn.
 Before writing any removal, it finishes probing the window's active group.
-If at least three active clients all return `no_contact`, the run reports
-`suspicious` and writes nothing. An incomplete group defers removals. A
-smaller all-absent sample also defers removals when other active clients
-remain outside the window.
+Once it probes three or more active non-canaries, at least one must return a
+verified `ok` in that run. Otherwise the run reports `suspicious` and writes
+nothing, including when ID returns a mix of `no_contact` and `unavailable`.
+For a group of one or two, a confirmed absence can still disable that client.
+An incomplete group defers removals. A smaller all-absent sample also defers
+removals when other active clients remain outside the window. If listing
+clients exhausts the time budget, the summary records one `deferred` count
+without a client line.
 
 | Schedule and ID response | Outcome | Schedule change |
 | --- | --- | --- |
@@ -538,6 +542,7 @@ remain outside the window.
 | Unlisted canary, verified address, CLIENT scope | `adopted` | Disable if active, then prepare a disabled non-canary with the verified snapshot. |
 | Unlisted canary, verified address, other or missing scope | `scope_refused` | Keep the current version and its state. |
 | Non-canary last disabled as REMOVED, same address returns at an equal or higher version | `prepared` | Append a fresh disabled version and snapshot. |
+| Non-canary last disabled as CONFLICT, verified address matches the pin at an equal or higher version | `prepared` | Append a fresh disabled version and snapshot. Staff can turn it on again. |
 | Other non-canary, same address and equal or higher contact version | `unchanged` | Preserve the staff decision, including OFF. |
 | Non-canary, different address and higher version | `changed` | Disable if active, then prepare a disabled version with the new pin. |
 | Non-canary, lower version or same version with a different address | `conflict` | Disable if active. Keep the previous snapshot. |
@@ -558,8 +563,10 @@ The CLI prints a JSON summary with outcome counts, the suspicious flag and
 counts by hashed exception class. Each following JSON line contains only the
 SHA-256 of the customer UUID and its outcome. A disabled or busy runner exits
 0, as does a clean run. A suspicious run, a refused tenant, a client error or
-a runner exception exits 1. The hourly log tag is
-`safeharbor-managed-weekly-reports`.
+a runner exception exits 1. The hourly cron logs under
+`safeharbor-managed-weekly-reports`. It sends TERM after 300 seconds and allows
+five more seconds before KILL. It logs a timeout at `user.err` and returns its
+status (124 or 137).
 
 ### Release and rollback
 
@@ -571,9 +578,10 @@ Run the PHP commands below from the deployed application directory.
 2. Before changing settings, count latest-active schedules with `canary=0`
    (expect zero). Count managed keys whose latest version is a canary outside
    `schedule_keys`. Review their contact scopes and the planned moves to OFF.
-3. Confirm with Frank that 8 West ID's `report_contacts.managed_customer_scope`
-   admits all managed customers for 8 West and that Safeharbor's
-   `id_report_contacts.enabled` is true.
+3. Confirm with Frank that Safeharbor should read weekly report contacts for
+   all of 8 West's managed customers and that `id_report_contacts.enabled` is
+   true in Safeharbor. Immediately before step 4's first manual run, change
+   8 West ID from `allowlist` to `report_contacts.managed_customer_scope = 'projected'`.
 4. Configure `managed_clients_actors` with `8west` and its active owner user
    ID. Set `managed_clients_enrollment_enabled=true` and run
    `php cron/managed_weekly_reports.php` once. Expect `prepared` for new

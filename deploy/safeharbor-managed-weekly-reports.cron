@@ -1,9 +1,9 @@
 # Safeharbor managed weekly reports. Installed as /etc/cron.d/safeharbor-managed-weekly-reports
 # (root:root 0644); rename it to safeharbor-managed-weekly-reports.disabled to pause enrollment.
-# The job holds the shared side of Safeharbor's deployment lock for its complete run.
+# The job holds the shared deployment lock while PHP runs, with TERM at 300 seconds and KILL five seconds later.
 # See docs/business-reports-contract.md, "Hourly contact checks".
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 MAILTO=""
 
-50 * * * * eightwest-safeharbor output=$(/usr/bin/flock --shared --nonblock --conflict-exit-code 0 /var/lib/safeharbor-report-scheduler/business-reports-deploy.lock /usr/bin/php /srv/8west/apps/safeharbor/current/cron/managed_weekly_reports.php 2>&1); rc=$?; priority=user.notice; fallback='managed_weekly_reports: deployment lock busy'; if ((rc)); then priority=user.err; fallback="managed_weekly_reports: runner exited with status $rc"; fi; /usr/bin/logger --stderr --tag safeharbor-managed-weekly-reports --priority "$priority" <<<"${output:-$fallback}" || { ((rc)) || exit 74; }; exit "$rc"
+50 * * * * eightwest-safeharbor output=$(/usr/bin/flock --shared --nonblock --close --conflict-exit-code 0 /var/lib/safeharbor-report-scheduler/business-reports-deploy.lock /usr/bin/timeout --signal=TERM --kill-after=5 300 /usr/bin/php /srv/8west/apps/safeharbor/current/cron/managed_weekly_reports.php 2>&1); rc=$?; priority=user.err; case $rc in 0) priority=user.notice; output=${output:-'managed_weekly_reports: deployment lock busy'};; 124|137) output="${output:+$output$'\n'}managed_weekly_reports: timed out with status $rc";; *) output=${output:-"managed_weekly_reports: runner exited with status $rc"};; esac; /usr/bin/logger --stderr --tag safeharbor-managed-weekly-reports --priority "$priority" <<<"$output" || { ((rc)) || exit 74; }; exit "$rc"

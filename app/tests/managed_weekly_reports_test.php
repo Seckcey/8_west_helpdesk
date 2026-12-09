@@ -395,6 +395,17 @@ weekly_check(weekly_run($db, $neverProbe, ['managed_clients_enrollment_enabled' 
 $noDatabase = new PDO('sqlite::memory:');
 weekly_check(managed_weekly_reports_run($noDatabase, [], [], $neverProbe) === ['disabled' => true],
     'default disabled worker needs no tables or probe');
+// Expire before the tenant lookup, during its binding list, or as the final binding read finishes.
+foreach ([1, 2, 3] as $checksBeforeExpiry) {
+    $ticks = 0;
+    $listingClock = static function () use (&$ticks, $checksBeforeExpiry): float {
+        return $ticks++ < $checksBeforeExpiry ? 0 : MWR_RUN_SECONDS;
+    };
+    $deferred = weekly_run($db, $neverProbe, [], 0, $listingClock);
+    weekly_check($deferred['counts'] === ['deferred' => 1] && $deferred['clients'] === []
+        && managed_weekly_reports_exit_code($deferred) === 0 && weekly_digest($db) === $baseline,
+        'an expired inventory records one deferral without a client or a write');
+}
 foreach ([102, 103, 201] as $wrongActor) {
     $denied = weekly_run($db, $neverProbe, ['managed_clients_actors' => ['one' => $wrongActor]]);
     weekly_check($denied['counts']['tenant_refused'] === 1 && managed_weekly_reports_exit_code($denied) === 1
@@ -425,6 +436,10 @@ $cases = [
     ['staff_off', 'ok', [], 'unchanged', 0, MWR_REASON_STAFF_OFF],
     ['staff_off', 'ok', ['contact_version' => 4], 'unchanged', 0, MWR_REASON_STAFF_OFF],
     ['removed', 'ok', [], 'prepared', 1, MWR_REASON_PREPARED],
+    ['conflict', 'ok', [], 'prepared', 1, MWR_REASON_PREPARED],
+    ['conflict', 'ok', ['contact_version' => 4], 'prepared', 1, MWR_REASON_PREPARED],
+    ['conflict', 'ok', ['contact_version' => 2], 'conflict', 0, MWR_REASON_CONFLICT],
+    ['conflict', 'ok', ['recipient_email' => 'next@example.test'], 'conflict', 0, MWR_REASON_CONFLICT],
     ['on', 'ok', ['contact_version' => 4,'recipient_email' => 'next@example.test'], 'changed', 2, MWR_REASON_CHANGED],
     ['off', 'ok', ['contact_version' => 4,'recipient_email' => 'next@example.test'], 'changed', 1, MWR_REASON_CHANGED],
     ['on', 'ok', ['contact_version' => 2], 'conflict', 1, MWR_REASON_CONFLICT],
@@ -438,6 +453,7 @@ $cases = [
     ['on', 'ok', ['customer_event_id' => weekly_uuid(888)], 'mismatch', 0, MWR_REASON_STAFF_ON],
 ];
 $testKey = managed_customer_activation_schedule_key(weekly_uuid(11));
+$disableReasons = ['staff_off' => MWR_REASON_STAFF_OFF, 'removed' => MWR_REASON_REMOVED, 'conflict' => MWR_REASON_CONFLICT];
 foreach ($cases as [$initial, $answer, $changes, $outcome, $added, $reason]) {
     $db = weekly_worker_db();
     weekly_worker_client($db, 11);
@@ -445,18 +461,20 @@ foreach ($cases as [$initial, $answer, $changes, $outcome, $added, $reason]) {
     if ($initial !== 'none') {
         $row = weekly_seed($db, 11, in_array($initial, ['listed','canary','off_canary'], true),
             !in_array($initial, ['off','off_canary'], true));
-        if (in_array($initial, ['staff_off','removed'], true)) {
+        if (isset($disableReasons[$initial])) {
             $row = business_report_transition_schedule($db, 'one', $testKey, 2, 'disabled', 101,
-                $initial === 'removed' ? MWR_REASON_REMOVED : MWR_REASON_STAFF_OFF)['schedule'];
+                $disableReasons[$initial])['schedule'];
         }
     }
     $probe = static fn() => weekly_answer($answer, 11, $changes);
+    $before = weekly_digest($db);
     $run = weekly_run($db, $probe, $initial === 'listed' ? ['schedule_keys' => [$testKey]] : []);
     $latest = business_report_latest_schedule($db, 1, $testKey);
     weekly_check($run['counts'] === [$outcome => 1]
         && $run['clients'] === [['customer_id_sha256' => hash('sha256', weekly_uuid(11)), 'outcome' => $outcome]]
         && (int)($latest['version_no'] ?? 0) === (int)($row['version_no'] ?? 0) + $added
         && ($latest['reason'] ?? null) === $reason, "decision $initial / $answer / $outcome");
+    if ($added === 0) weekly_check(weekly_digest($db) === $before, "decision $initial / $answer / $outcome writes nothing");
     if (in_array($outcome, ['adopted','prepared','changed'], true)) {
         $snapshot = business_report_id_client_contact_for_schedule($db, 1, (int)$latest['id']);
         weekly_check($latest['status'] === 'disabled' && (int)$latest['canary'] === 0
@@ -521,10 +539,31 @@ $mixed = weekly_run($db, static function (string $uuid) use ($db, &$seen, $befor
     $seen[] = $uuid;
     return weekly_answer($uuid === weekly_uuid(13) ? 'unavailable' : 'no_contact');
 });
-weekly_check(!$mixed['suspicious'] && $mixed['counts']['removed'] === 2 && $mixed['counts']['unavailable'] === 1
-    && managed_weekly_reports_exit_code($mixed) === 0 && $seen === array_map('weekly_uuid', [11,12,13,10])
-    && managed_weekly_report_state($db, 1, 13)['state'] === 'on',
-    'mixed answers remove only confirmed absences and skip foreign, master, inactive and unrestored clients');
+weekly_check($mixed['suspicious'] && $mixed['counts'] === ['suspicious' => 3] && managed_weekly_reports_exit_code($mixed) === 1
+    && $seen === array_map('weekly_uuid', [11,12,13]) && weekly_digest($db) === $before,
+    'absent and unavailable active clients stop the whole run before any write');
+$unavailable = weekly_run($db, static fn() => weekly_answer('unavailable'));
+weekly_check($unavailable['suspicious'] && $unavailable['counts'] === ['suspicious' => 3] && weekly_digest($db) === $before,
+    'an entirely unavailable active group also stops the run');
+$seen = [];
+$healthy = weekly_run($db, static function (string $uuid) use ($db, &$seen, $before): array {
+    if (count($seen) < 3) weekly_check(weekly_digest($db) === $before, 'all active probes precede removal');
+    $seen[] = $uuid;
+    return match ($uuid) {
+        weekly_uuid(12) => weekly_answer('unavailable'),
+        weekly_uuid(13) => weekly_answer('ok', 13),
+        default => weekly_answer('no_contact'),
+    };
+});
+weekly_check(!$healthy['suspicious'] && managed_weekly_reports_exit_code($healthy) === 0
+    && $healthy['counts'] === ['removed' => 1, 'unavailable' => 1, 'unchanged' => 1, 'no_address' => 1]
+    && $seen === array_map('weekly_uuid', [11,12,13,10]) && managed_weekly_report_state($db, 1, 11)['reason'] === MWR_REASON_REMOVED
+    && managed_weekly_report_state($db, 1, 12)['state'] === 'on' && managed_weekly_report_state($db, 1, 13)['state'] === 'on',
+    'one verified active contact permits only the confirmed removal and skips foreign, master, inactive and unrestored clients');
+$pair = weekly_run($db, static fn(string $uuid) => weekly_answer($uuid === weekly_uuid(12) ? 'no_contact' : 'unavailable'));
+weekly_check(!$pair['suspicious'] && ($pair['counts']['removed'] ?? 0) === 1
+    && managed_weekly_report_state($db, 1, 12)['reason'] === MWR_REASON_REMOVED && managed_weekly_report_state($db, 1, 13)['state'] === 'on',
+    'two active clients still permit an individual confirmed removal without an ok answer');
 
 $db = weekly_worker_db();
 foreach (range(1, 64) as $id) weekly_worker_client($db, $id);
@@ -577,7 +616,7 @@ weekly_check($largeStop['suspicious'] && count($seen) === 60 && weekly_digest($d
 $seen = [];
 weekly_run($db, static function (string $uuid) use (&$seen): array {
     $seen[] = $uuid;
-    return weekly_answer('unavailable');
+    return $uuid === weekly_uuid(1) ? weekly_answer('ok', 1) : weekly_answer('unavailable');
 }, [], 61);
 weekly_check(count($seen) === 60 && end($seen) === weekly_uuid(62), 'a waiting client gets a turn even with 61 active schedules');
 
@@ -727,12 +766,41 @@ PHP);
             }
         }
     }
+    // Exercise the deployed Bash command on Linux with a disposable lock, a short timeout and a local log sink.
+    if (PHP_OS_FAMILY === 'Linux') {
+        $cronLines = file(__DIR__ . '/../../deploy/safeharbor-managed-weekly-reports.cron', FILE_IGNORE_NEW_LINES);
+        $jobs = array_values(preg_grep('/^[0-9*]/', $cronLines));
+        $prefix = '50 * * * * eightwest-safeharbor ';
+        weekly_check(count($jobs) === 1 && str_starts_with($jobs[0], $prefix) && !str_contains($jobs[0], '%'), 'one hourly cron command');
+        $lockFile = $root . '/deploy.lock';
+        foreach ([124 => '', 137 => 'trap "" TERM; '] as $timeoutStatus => $signalSetup) {
+            $child = $signalSetup . 'if /usr/bin/flock --exclusive --nonblock ' . escapeshellarg($lockFile)
+                . ' /usr/bin/true; then exit 64; fi; echo partial-worker-output; exec /usr/bin/sleep 3';
+            $command = strtr(substr($jobs[0], strlen($prefix)), [
+                '/var/lib/safeharbor-report-scheduler/business-reports-deploy.lock' => escapeshellarg($lockFile),
+                '/usr/bin/php /srv/8west/apps/safeharbor/current/cron/managed_weekly_reports.php' => '/usr/bin/bash -c ' . escapeshellarg($child),
+                '--signal=TERM --kill-after=5 300 ' => '--signal=TERM --kill-after=0.2 1 ',
+                '/usr/bin/logger' => 'capture_log',
+            ]);
+            weekly_check(!str_contains($command, '/srv/') && !str_contains($command, '/var/lib/'), 'cron fixture uses only disposable paths');
+            $process = proc_open(['/usr/bin/bash', '-c', 'capture_log() { echo "$*"; cat; }' . "\n" . $command],
+                [1 => ['pipe','w'], 2 => ['redirect',1]], $pipes);
+            $log = stream_get_contents($pipes[1]);
+            fclose($pipes[1]);
+            weekly_check(proc_close($process) === $timeoutStatus && str_contains($log, '--priority user.err')
+                && str_contains($log, 'partial-worker-output') && str_contains($log, "timed out with status $timeoutStatus"),
+                'cron logs and returns the timeout status even after partial output');
+            $exclusive = proc_open(['/usr/bin/flock', '--exclusive', '--nonblock', $lockFile, '/usr/bin/true'], [], $pipes);
+            weekly_check(proc_close($exclusive) === 0, 'an exclusive deploy lock is available after the timeout');
+        }
+    }
 } finally {
     unlink($root . '/cron/managed_weekly_reports.php');
     unlink($root . '/lib/managed_weekly_reports.php');
     unlink($root . '/lib/bootstrap.php');
     unlink($root . '/fixture.sqlite');
     if (is_file($root . '/php-errors.log')) unlink($root . '/php-errors.log');
+    if (is_file($root . '/deploy.lock')) unlink($root . '/deploy.lock');
     rmdir($root . '/cron');
     rmdir($root . '/lib');
     rmdir($root);

@@ -424,7 +424,7 @@ function managed_weekly_reports_reconcile(
             } elseif (!$sameAddress) {
                 $outcome = 'changed';
                 $reason = MWR_REASON_CHANGED;
-            } elseif ($row['reason'] === MWR_REASON_REMOVED && !$active) {
+            } elseif (!$active && in_array($row['reason'], [MWR_REASON_REMOVED, MWR_REASON_CONFLICT], true)) {
                 $outcome = 'prepared';
                 $reason = MWR_REASON_PREPARED;
             } else {
@@ -514,6 +514,10 @@ function managed_weekly_reports_run(
     $now ??= time();
     $probe ??= 'managed_weekly_reports_probe';
     $clients = managed_weekly_reports_candidates($pdo, business_report_config($rawReportConfig), $result, $clock, $deadline);
+    if ($clock() >= $deadline) {
+        managed_weekly_reports_record($result, 'deferred');
+        return $result;
+    }
     if (!$clients) return $result;
     $start = intdiv($now, 3600) % count($clients);
     $rotated = array_merge(array_slice($clients, $start), array_slice($clients, 0, $start));
@@ -541,22 +545,24 @@ function managed_weekly_reports_run(
     };
     $observed = [];
     $absent = 0;
+    $hasVerifiedContact = false;
     foreach ($active as $row) {
         try {
             $answer = $read($row);
             if ($answer === null) break;
             if ($answer['state'] === 'no_contact') ++$absent;
+            if ($answer['state'] === 'ok') $hasVerifiedContact = true;
             $observed[] = [$row, $answer];
         } catch (Throwable $error) {
             managed_weekly_reports_record($result, 'error', $row['customer_id'], $error);
         }
     }
-    $complete = count($observed) === count($active);
-    if ($complete && $absent >= 3 && $absent === count($active)) {
+    if ($attempts >= 3 && !$hasVerifiedContact) {
         $result['suspicious'] = true;
-        foreach ($active as $row) managed_weekly_reports_record($result, 'suspicious', $row['customer_id']);
+        foreach ($observed as [$row]) managed_weekly_reports_record($result, 'suspicious', $row['customer_id']);
         return $result;
     }
+    $complete = count($observed) === count($active);
     $allowRemoval = $eligibilityComplete && $complete && ($allActive === count($active) || $absent < count($observed));
     $apply = static function (array $row, array $answer) use ($pdo, &$result, $allowRemoval, $clock, $deadline): void {
         try {

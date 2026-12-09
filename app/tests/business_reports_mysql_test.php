@@ -1960,6 +1960,27 @@ report_mysql_check('MySQL worker preserves the latest-active subset and safe out
     $activeAfter === $activeAfterFirst && $protectedDigest() === $protectedBefore
     && !str_contains(json_encode([$firstWorker,$secondWorker], JSON_THROW_ON_ERROR), '@'));
 
+report_mysql_check('staff enable the restored schedule before the conflict fixture',
+    managed_weekly_report_set($pdo, 1, 92, 101, true, (int)$restored['version_no'], $managedConfig)['ok']);
+$conflictRun = managed_weekly_reports_locked_run($pdo, $enrollConfig, [], static function (string $uuid) use ($workerProbe, $customerId): array {
+    $answer = $workerProbe($uuid);
+    if ($uuid === $customerId) $answer['evidence']['recipient_email'] = 'different@example.test';
+    return $answer;
+});
+$conflicted = business_report_latest_schedule($pdo, 1, $managedKey);
+report_mysql_check('same-version address conflict leaves a disabled version without a new snapshot',
+    ($conflictRun['counts']['conflict'] ?? 0) === 1 && $conflicted['status'] === 'disabled'
+    && $conflicted['reason'] === MWR_REASON_CONFLICT && business_report_id_client_contact_for_schedule($pdo, 1, (int)$conflicted['id']) === null);
+$recoveryRun = managed_weekly_reports_locked_run($pdo, $enrollConfig, [], $workerProbe);
+$recovered = business_report_latest_schedule($pdo, 1, $managedKey);
+$recoveredPin = business_report_id_client_contact_for_schedule($pdo, 1, (int)$recovered['id']);
+report_mysql_check('a verified matching address recovers a CONFLICT hold under the real snapshot trigger',
+    ($recoveryRun['counts']['prepared'] ?? 0) === 1 && $recovered['status'] === 'disabled'
+    && (int)$recovered['canary'] === 0 && $recovered['reason'] === MWR_REASON_PREPARED
+    && (int)$recovered['version_no'] === (int)$conflicted['version_no'] + 1 && is_array($recoveredPin)
+    && $recoveredPin['recipient_email'] === $managedContact['recipient_email']
+    && (int)$recoveredPin['contact_version'] === $managedContact['contact_version'] && $protectedDigest() === $protectedBefore);
+
 $countsBeforeReplay = $pdo->query(
     "SELECT CONCAT(
       (SELECT COUNT(*) FROM business_report_definition_versions),':',
