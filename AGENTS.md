@@ -98,8 +98,8 @@ file, a database, or a settings file). Tests check behaviour, not wording or fil
 10. **Look and feel.** Brand values come from `brand/tokens.json` (mirrored by hand at the top of
     `app/public/assets/css/app.css`); generated SVGs are never hand-edited. The 8 West Standard: fast,
     keyboard-first, ⌘K reaches everything, dark-mode first, gold means attention, mint means resolved.
-    After UI work, look at it in a real browser; `tools/shots/` has Playwright helpers (the walkthrough
-    writes tickets, so point it only at a disposable copy).
+    After UI work, check it in a real browser — the `tools/shots/` walkthrough and Westy check require
+    an explicit target and refuse production sites (use a disposable copy because the walkthrough changes tickets).
 
 ## Toolchain notes (Windows dev machine)
 

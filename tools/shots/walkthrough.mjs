@@ -14,17 +14,19 @@
  * If any required input is missing, the script names it and exits non-zero
  * before launching a browser, creating the output directory or touching
  * the network.
+ * Production sites are refused. Use a local or disposable test copy.
  *
  * Captures: login, queue, keyboard ops, ticket, reply, clients, client,
  * time, palette → PNGs in C:/tmp/shots (or $SHOTS).
  */
 import { mkdirSync } from "node:fs";
+import { verificationTarget } from "./verification-target.mjs";
 
-const BASE = process.env.BASE ?? "";
+const targetInput = process.env.BASE ?? "";
 const EMAIL = process.env.SH_EMAIL ?? "";
 const PASSWORD = process.env.SH_PASSWORD ?? "";
 const missing = [
-  ["BASE", BASE],
+  ["BASE", targetInput],
   ["SH_EMAIL", EMAIL],
   ["SH_PASSWORD", PASSWORD],
 ].filter(([, v]) => v.trim() === "").map(([k]) => k);
@@ -38,7 +40,13 @@ if (missing.length) {
   process.exit(2);
 }
 
-// Loaded only after the input check so a missing input fails fast and clearly.
+const { origin: BASE, error } = verificationTarget("BASE", targetInput);
+if (error) {
+  console.error(error);
+  process.exit(2);
+}
+
+// Load Playwright only after all inputs pass validation.
 const { chromium } = await import("playwright");
 
 const OUT = process.env.SHOTS ?? "C:/tmp/shots";
