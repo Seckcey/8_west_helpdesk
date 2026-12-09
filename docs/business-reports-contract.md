@@ -468,7 +468,6 @@ off after the one redacted onboarding fetch; cron does not need or use them.
 `managed_clients_enabled` and `managed_clients_enrollment_enabled` default to
 false. `managed_clients_actors` defaults to an empty map and accepts up to 25
 tenant slugs, each paired with a positive owner or admin user ID.
-Configurations that omit all three keys retain the original normalized array.
 
 With `managed_clients_enabled=true` and `canary_only=false`, a schedule with
 `canary=0` can qualify through its database records. Its tenant ID must match

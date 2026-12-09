@@ -196,7 +196,7 @@ function business_report_config(?array $source = null): array
         throw new BusinessReportValidationException('Business report lease must be 30 through 300 seconds.');
     }
 
-    $config = [
+    return [
         'generation_enabled' => ($source['generation_enabled'] ?? false) === true,
         'delivery_enabled' => ($source['delivery_enabled'] ?? false) === true,
         'canary_only' => ($source['canary_only'] ?? true) !== false,
@@ -206,21 +206,11 @@ function business_report_config(?array $source = null): array
         'client_keys' => business_report_client_allowlist($source['client_keys'] ?? []),
         'recipient_emails' => business_report_email_allowlist($source['recipient_emails'] ?? []),
         'lease_seconds' => $leaseSeconds,
-    ];
-
-    // Preserve the original normalized array for installations with no managed-client settings.
-    $managedDefaults = [
-        'managed_clients_enabled' => false,
-        'managed_clients_enrollment_enabled' => false,
-        'managed_clients_actors' => [],
-    ];
-    if (array_intersect_key($source, $managedDefaults) === []) return $config;
-
-    $source += $managedDefaults;
-    return $config + [
-        'managed_clients_enabled' => $source['managed_clients_enabled'] === true,
-        'managed_clients_enrollment_enabled' => $source['managed_clients_enrollment_enabled'] === true,
-        'managed_clients_actors' => business_report_managed_actors($source['managed_clients_actors']),
+        'managed_clients_enabled' => ($source['managed_clients_enabled'] ?? false) === true,
+        'managed_clients_enrollment_enabled' => ($source['managed_clients_enrollment_enabled'] ?? false) === true,
+        'managed_clients_actors' => business_report_managed_actors(
+            array_key_exists('managed_clients_actors', $source) ? $source['managed_clients_actors'] : [],
+        ),
     ];
 }
 
@@ -3261,12 +3251,13 @@ function business_report_delivery_graph_config(array $config, ?array $mailGraph)
 
 function business_report_stop_line(string $businessName): string
 {
-    if (trim($businessName) === '' || mb_strlen($businessName, 'UTF-8') > 128
+    $name = trim($businessName);
+    if ($name === '' || mb_strlen($businessName, 'UTF-8') > 128
         || !business_report_archive_strings_are_safe($businessName)
     ) {
-        $businessName = 'your IT support team';
+        return 'To stop these weekly reports, contact your IT support team and ask them to turn them off.';
     }
-    return "To stop these weekly reports, contact {$businessName} and ask us to turn them off.";
+    return "To stop these weekly reports, contact {$name} and ask us to turn them off.";
 }
 
 function business_report_delivery_body(PDO $pdo, array $context, string $archivedText, array $config): string

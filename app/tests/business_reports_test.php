@@ -295,6 +295,9 @@ report_check('default configuration is fully inert', business_report_config([]) 
     'client_keys' => [],
     'recipient_emails' => [],
     'lease_seconds' => 120,
+    'managed_clients_enabled' => false,
+    'managed_clients_enrollment_enabled' => false,
+    'managed_clients_actors' => [],
 ]);
 
 $managedDefaults = business_report_config(['managed_clients_actors' => []]);
@@ -3410,6 +3413,8 @@ function report_managed_weekly_checks(array $schema, string $customerId, array $
 }
 report_managed_weekly_checks($schema, $managedCustomerId, $managedCustomerContact);
 
+report_check('the stop line trims spaces around a usable business name',
+    business_report_stop_line('  Tenant One  ') === 'To stop these weekly reports, contact Tenant One and ask us to turn them off.');
 $longName = str_repeat('é', 128);
 report_check('the stop line accepts a 128-character business name',
     business_report_stop_line($longName) === "To stop these weekly reports, contact {$longName} and ask us to turn them off.");
