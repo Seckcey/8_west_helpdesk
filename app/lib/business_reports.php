@@ -25,8 +25,9 @@ const BUSINESS_REPORT_CONTACT_SCOPE_TENANT = 'TENANT';
 const BUSINESS_REPORT_CONTACT_SCOPE_CLIENT = 'CLIENT';
 const BUSINESS_REPORT_ARCHIVE_MAX_COUNT = 4294967295;
 const BUSINESS_REPORT_ARCHIVE_MAX_MINUTES = 4294967295;
-const BUSINESS_REPORT_MILEPOST_CUSTOMER_UUID =
-    '/\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/D';
+const BUSINESS_REPORT_CUSTOMER_UUID_FRAGMENT = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
+const BUSINESS_REPORT_MILEPOST_CUSTOMER_UUID = '/\A' . BUSINESS_REPORT_CUSTOMER_UUID_FRAGMENT . '\z/D';
+const BUSINESS_REPORT_MANAGED_KEY_PATTERN = '/\Amanaged-weekly-v3:(' . BUSINESS_REPORT_CUSTOMER_UUID_FRAGMENT . ')\z/D';
 const BUSINESS_REPORT_MASTER_CUSTOMER_ID = '4ebaeefa-b101-47f8-ac76-e49ab309d272';
 
 class BusinessReportException extends RuntimeException {}
@@ -195,7 +196,7 @@ function business_report_config(?array $source = null): array
         throw new BusinessReportValidationException('Business report lease must be 30 through 300 seconds.');
     }
 
-    return [
+    $config = [
         'generation_enabled' => ($source['generation_enabled'] ?? false) === true,
         'delivery_enabled' => ($source['delivery_enabled'] ?? false) === true,
         'canary_only' => ($source['canary_only'] ?? true) !== false,
@@ -206,6 +207,36 @@ function business_report_config(?array $source = null): array
         'recipient_emails' => business_report_email_allowlist($source['recipient_emails'] ?? []),
         'lease_seconds' => $leaseSeconds,
     ];
+
+    // Preserve the original normalized array for installations with no managed-client settings.
+    $managedDefaults = [
+        'managed_clients_enabled' => false,
+        'managed_clients_enrollment_enabled' => false,
+        'managed_clients_actors' => [],
+    ];
+    if (array_intersect_key($source, $managedDefaults) === []) return $config;
+
+    $source += $managedDefaults;
+    return $config + [
+        'managed_clients_enabled' => $source['managed_clients_enabled'] === true,
+        'managed_clients_enrollment_enabled' => $source['managed_clients_enrollment_enabled'] === true,
+        'managed_clients_actors' => business_report_managed_actors($source['managed_clients_actors']),
+    ];
+}
+
+/** @return array<string,int> */
+function business_report_managed_actors(mixed $value): array
+{
+    if (!is_array($value) || count($value) > 25) {
+        throw new BusinessReportValidationException('Managed report actors must be a map of up to 25 tenants.');
+    }
+    foreach ($value as $slug => $actorId) {
+        if (!is_string($slug) || !is_int($actorId) || $actorId < 1) {
+            throw new BusinessReportValidationException('Managed report actors require a tenant slug and positive user id.');
+        }
+        business_report_slug($slug);
+    }
+    return $value;
 }
 
 /** @return list<string> */
@@ -1780,6 +1811,7 @@ function business_report_transition_schedule(
                 $gateSchedule,
                 business_report_config($rawConfig),
                 'dry_run',
+                $pdo,
             );
         }
         $insert = $pdo->prepare(
@@ -1850,7 +1882,67 @@ function business_report_active_schedule(PDO $pdo, string $tenantSlug, string $s
 }
 
 /** @param array<string,mixed> $schedule @param array<string,mixed> $config */
-function business_report_assert_schedule_gate(array $schedule, array $config, string $gate): void
+function business_report_managed_client_schedule_allowed(PDO $pdo, array $schedule, array $config): bool
+{
+    if (($config['managed_clients_enabled'] ?? false) !== true || (int)($schedule['canary'] ?? -1) !== 0) {
+        return false;
+    }
+    $tenantId = (int)($schedule['tenant_id'] ?? 0);
+    $clientId = (int)($schedule['client_id'] ?? 0);
+    $tenantSlug = (string)($schedule['tenant_slug'] ?? '');
+    $scheduleKey = (string)($schedule['schedule_key'] ?? '');
+    if ($tenantId < 1 || $clientId < 1 || !isset($config['managed_clients_actors'][$tenantSlug])
+        || preg_match(BUSINESS_REPORT_MANAGED_KEY_PATTERN, $scheduleKey, $match) !== 1
+        || $match[1] === BUSINESS_REPORT_MASTER_CUSTOMER_ID
+    ) {
+        return false;
+    }
+
+    $query = $pdo->prepare(
+        "SELECT t.slug, b.customer_id, idb.id_tenant_key
+           FROM suite_customer_sync_bindings b
+           JOIN tenants t ON t.id = b.tenant_id
+           JOIN business_report_id_client_bindings idb
+             ON idb.tenant_id = b.tenant_id AND idb.client_id = b.client_id
+          WHERE b.tenant_id = ? AND b.client_id = ? AND b.customer_id = ? AND b.status = 'active'"
+    );
+    $query->execute([$tenantId, $clientId, $match[1]]);
+    $bindings = $query->fetchAll(PDO::FETCH_ASSOC);
+    if (count($bindings) !== 1
+        || $bindings[0]['slug'] !== $tenantSlug
+        || $bindings[0]['customer_id'] !== $match[1]
+    ) {
+        return false;
+    }
+    try {
+        $scope = business_report_contact_scope_for_key($pdo, $tenantId, $scheduleKey);
+    } catch (BusinessReportException) {
+        return false;
+    }
+    if (($scope['scope'] ?? null) !== BUSINESS_REPORT_CONTACT_SCOPE_CLIENT
+        || (int)$scope['evidence']['client_id'] !== $clientId
+        || $scope['evidence']['id_tenant_key'] !== $bindings[0]['id_tenant_key']
+        || !hash_equals((string)$scope['evidence']['recipient_email'], (string)($schedule['recipient_email'] ?? ''))
+    ) {
+        return false;
+    }
+
+    $other = $pdo->prepare(
+        "SELECT 1 FROM business_report_schedule_versions s
+          WHERE s.tenant_id = ? AND s.client_id = ? AND s.schedule_key <> ? AND s.status = 'active'
+            AND NOT EXISTS (
+                SELECT 1 FROM business_report_schedule_versions newer
+                 WHERE newer.tenant_id = s.tenant_id AND newer.schedule_key = s.schedule_key
+                   AND newer.version_no > s.version_no
+            )
+          LIMIT 1"
+    );
+    $other->execute([$tenantId, $clientId, $scheduleKey]);
+    return $other->fetchColumn() === false;
+}
+
+/** @param array<string,mixed> $schedule @param array<string,mixed> $config */
+function business_report_assert_schedule_gate(array $schedule, array $config, string $gate, ?PDO $pdo = null): void
 {
     if (!in_array($gate, ['generation', 'delivery', 'dry_run'], true)) {
         throw new BusinessReportValidationException('Business report gate is invalid.');
@@ -1875,6 +1967,7 @@ function business_report_assert_schedule_gate(array $schedule, array $config, st
     ) {
         if (function_exists('db') && function_exists('suite_managed_report_schedule_allowed')
             && suite_managed_report_schedule_allowed(db(), $schedule)) return;
+        if ($pdo !== null && business_report_managed_client_schedule_allowed($pdo, $schedule, $config)) return;
         throw new BusinessReportGateException(
             'Report schedule, tenant, client, and recipient must be exactly allowlisted.',
         );
@@ -2867,7 +2960,7 @@ function business_report_generate(
         (int)$schedule['tenant_id'],
         (int)$schedule['client_id'],
     );
-    business_report_assert_schedule_gate($schedule, $config, $dryRun ? 'dry_run' : 'generation');
+    business_report_assert_schedule_gate($schedule, $config, $dryRun ? 'dry_run' : 'generation', $pdo);
     $window = business_report_next_window($pdo, $schedule);
     if ($dryRun) {
         // A dry run is deliberately read-only and does not take the tenant
@@ -3166,6 +3259,25 @@ function business_report_delivery_graph_config(array $config, ?array $mailGraph)
     return $reportGraph;
 }
 
+function business_report_stop_line(string $businessName): string
+{
+    if (trim($businessName) === '' || mb_strlen($businessName, 'UTF-8') > 128
+        || !business_report_archive_strings_are_safe($businessName)
+    ) {
+        $businessName = 'your IT support team';
+    }
+    return "To stop these weekly reports, contact {$businessName} and ask us to turn them off.";
+}
+
+function business_report_delivery_body(PDO $pdo, array $context, string $archivedText, array $config): string
+{
+    if (($config['managed_clients_enabled'] ?? false) !== true) return $archivedText;
+
+    $tenant = $pdo->prepare('SELECT name FROM tenants WHERE id = ?');
+    $tenant->execute([(int)$context['tenant_id']]);
+    return $archivedText . "\n" . business_report_stop_line((string)$tenant->fetchColumn()) . "\n";
+}
+
 /**
  * @param null|callable(string,string,string):array{outcome:string,provider_http:int|null,outcome_code:string} $transport
  * @return array{action:string,status:string,archive_id:int,attempt_id:int|null}
@@ -3231,10 +3343,11 @@ function business_report_deliver(
         128,
         'Archived client name',
     );
-    business_report_assert_schedule_gate($context, $config, 'delivery');
+    business_report_assert_schedule_gate($context, $config, 'delivery', $pdo);
     if ((string)$context['schedule_status'] !== 'active') {
         throw new BusinessReportGateException('The archived report schedule was not active when delivery was created.');
     }
+    $body = business_report_delivery_body($pdo, $context, $archivedContent['text'], $config);
 
     $transportWasInjected = $transport !== null;
     if ($transport === null) {
@@ -3328,7 +3441,7 @@ function business_report_deliver(
         $outcome = $transport(
             (string)$context['recipient_email'],
             $subject,
-            $archivedContent['text'],
+            $body,
         );
         $pdo->commit();
         $managedBoundaryTransaction = false;
@@ -3414,7 +3527,7 @@ function business_report_due_schedule_keys(
                 (string)$row['tenant_slug'],
                 (string)$row['schedule_key'],
             );
-            business_report_assert_schedule_gate($schedule, $config, 'generation');
+            business_report_assert_schedule_gate($schedule, $config, 'generation', $pdo);
             $window = business_report_next_window($pdo, $schedule);
         } catch (BusinessReportException) {
             continue;
@@ -3473,7 +3586,7 @@ function business_report_pending_archive_ids(
                 (int)$delivery['tenant_id'],
                 (int)$delivery['client_id'],
             );
-            business_report_assert_schedule_gate($delivery, $config, 'delivery');
+            business_report_assert_schedule_gate($delivery, $config, 'delivery', $pdo);
         } catch (BusinessReportGateException) {
             continue;
         }

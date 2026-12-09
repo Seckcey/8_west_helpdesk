@@ -394,8 +394,8 @@ Before acquiring a lease, delivery re-verifies the exact archive hash, requires
 the exact canonical text regenerated from archived metrics, and verifies that
 the archived schedule version is still the latest active version. Appending a
 disable or reconfiguration therefore revokes any old pending delivery. The
-email subject and body come from canonical archived facts, not a later client
-rename or caller-supplied text.
+email subject uses the archived client name, and the report text in the body
+comes from the verified archive.
 
 ## Default-off gates
 
@@ -425,7 +425,7 @@ Fresh and production configuration must begin with:
 ],
 ```
 
-Activation requires all of these independently:
+A hand-listed canary requires all of the following.
 
 1. migration 013 with its fifteen triggers, plus migration 017 with its two
    tenant evidence tables and six separate triggers; customer schedules also
@@ -462,6 +462,29 @@ its exact schedule, tenant, client, and recipient allowlists are installed,
 while `generation_enabled=false` and `delivery_enabled=false` still prevent
 archive creation and email submission. The contact lookup gates were turned
 off after the one redacted onboarding fetch; cron does not need or use them.
+
+## All managed clients mode
+
+`managed_clients_enabled` and `managed_clients_enrollment_enabled` default to
+false. `managed_clients_actors` defaults to an empty map and accepts up to 25
+tenant slugs, each paired with a positive owner or admin user ID.
+Configurations that omit all three keys retain the original normalized array.
+
+With `managed_clients_enabled=true` and `canary_only=false`, a schedule with
+`canary=0` can qualify through its database records. Its tenant ID must match
+the configured slug. The UUID in `managed-weekly-v3:<uuid>` must identify the
+single active Milepost binding for that tenant and client and must differ from
+the master customer ID. The latest CLIENT contact evidence must match the
+client, its bound 8 West ID tenant key and the exact pinned recipient. At
+delivery the pin comes from the delivery row. Another schedule key whose
+latest version is active for the same tenant and client blocks this path.
+Generation and delivery still require their respective switches.
+
+While `managed_clients_enabled=true`, every report email, including a
+hand-listed canary, ends with a line telling the recipient whom to contact to
+turn reports off. Delivery adds this footer before claiming its lease. The
+portal displays the original report text, and the content hash covers the
+archived metrics and text.
 
 ## Operator workflow
 
