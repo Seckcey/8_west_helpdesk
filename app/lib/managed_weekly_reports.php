@@ -107,7 +107,10 @@ function managed_weekly_report_state_row(?array $row): array
 /** One read for a tenant's list, or the same projection restricted to a single client's card. */
 function managed_weekly_report_clients(PDO $pdo, int $tenantId, ?int $clientId = null): array
 {
-    $keySql = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite' ? '(? || b.customer_id)' : 'CONCAT(?, b.customer_id)';
+    // The MySQL UUID is ascii_bin, while the bound prefix and stored key can have different collations.
+    $scheduleKeyMatch = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite'
+        ? 'v.schedule_key = (? || b.customer_id) COLLATE BINARY'
+        : 'CAST(v.schedule_key AS BINARY) = CONCAT(CAST(? AS BINARY), CAST(b.customer_id AS BINARY))';
     $params = [MANAGED_CUSTOMER_ACTIVATION_PREFIX, $tenantId, BUSINESS_REPORT_MASTER_CUSTOMER_ID];
     $clientFilter = '';
     if ($clientId !== null) {
@@ -130,7 +133,7 @@ function managed_weekly_report_clients(PDO $pdo, int $tenantId, ?int $clientId =
            JOIN clients c ON c.tenant_id = b.tenant_id AND c.id = b.client_id
            LEFT JOIN business_report_schedule_versions s ON s.tenant_id = b.tenant_id AND s.client_id = b.client_id
             AND s.id = (SELECT v.id FROM business_report_schedule_versions v
-                         WHERE v.tenant_id = b.tenant_id AND v.schedule_key = {$keySql}
+                         WHERE v.tenant_id = b.tenant_id AND v.client_id = b.client_id AND {$scheduleKeyMatch}
                          ORDER BY v.version_no DESC LIMIT 1)
            LEFT JOIN users u ON u.tenant_id = s.tenant_id AND u.id = s.created_by_user_id
            LEFT JOIN business_report_archives a ON a.tenant_id = b.tenant_id

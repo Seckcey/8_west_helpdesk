@@ -1729,24 +1729,66 @@ report_mysql_check(
 
 $customerId = '77777777-7777-4777-8777-777777777777';
 $managedKey = managed_customer_activation_schedule_key($customerId);
-$pdo->prepare('INSERT INTO clients (id,tenant_id,name) VALUES (?,?,?)')->execute([92, 1, 'Managed switch fixture']);
-$pdo->prepare("INSERT INTO suite_customer_sync_bindings
-    (tenant_id,customer_id,client_id,source_version,display_name,status,last_event_id,last_occurred_at,last_request_sha256)
-    VALUES (?,?,?,1,?,'active',?,UTC_TIMESTAMP(),?)")->execute([
-        1, $customerId, 92, 'Managed switch fixture', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa92', str_repeat('a', 64),
-    ]);
+$pdo->prepare('INSERT INTO clients (id,tenant_id,name) VALUES (?,?,?),(?,?,?)')->execute([
+    92, 1, 'Managed switch fixture', 93, 1, 'Master switch fixture',
+]);
 $managedConfig = ['managed_clients_enabled' => true, 'managed_clients_actors' => ['one' => 101], 'canary_only' => false];
 $managedContact = [
     'tenant_key' => 'ewid-t92', 'tenant_slug' => 'managed-switch', 'contact_version' => 1,
     'recipient_email' => 'fixture@example.test', 'generated_at' => '2026-09-01T00:00:00Z',
     'generated_at_db' => '2026-09-01 00:00:00', 'request_nonce_sha256' => str_repeat('7', 64), 'response_sha256' => str_repeat('8', 64),
 ];
+// A manual schedule can predate this client's Milepost binding.
+$legacyKey = $managedKey . '-old';
+business_report_prepare_schedule($pdo, 'one', $legacyKey, 92, (int)$definitionV3['definition']['id'],
+    $managedContact['recipient_email'], 'America/Los_Angeles', 3, '09:00:00', true, 101, 'Legacy weekly schedule');
+$bindCustomer = $pdo->prepare("INSERT INTO suite_customer_sync_bindings
+    (tenant_id,customer_id,client_id,source_version,display_name,status,last_event_id,last_occurred_at,last_request_sha256)
+    VALUES (?,?,?,1,?,'active',?,UTC_TIMESTAMP(),?)");
+$bindCustomer->execute([1, $customerId, 92, 'Managed switch fixture', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa92', str_repeat('a', 64)]);
+$bindCustomer->execute([1, BUSINESS_REPORT_MASTER_CUSTOMER_ID, 93, 'Master switch fixture', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa93', str_repeat('b', 64)]);
+$bindCustomer->execute([2, '88888888-8888-4888-8888-888888888888', 22, 'Client Two', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa22', str_repeat('c', 64)]);
+
+// The schema permits a differently cased key. Roll it back before preparing the canonical key under the unique index.
+$pdo->beginTransaction();
+try {
+    $caseVariant = strtoupper($managedKey);
+    $pdo->prepare("INSERT INTO business_report_contact_scope_bindings (tenant_id,schedule_key,contact_scope,created_by_user_id,reason)
+        VALUES (?,?,'MANUAL',?,?)")->execute([1, $caseVariant, 101, 'Case variant fixture']);
+    $pdo->prepare("INSERT INTO business_report_schedule_versions
+        (tenant_id,schedule_key,version_no,definition_version_id,client_id,recipient_email,schedule_timezone,
+         delivery_weekday,delivery_local_time,created_by_user_id,reason)
+        VALUES (?,?,1,?,?,?,'America/Los_Angeles',3,'09:00:00',?,?)")->execute([
+            1, $caseVariant, (int)$definitionV3['definition']['id'], 92, $managedContact['recipient_email'], 101, 'Case variant fixture',
+        ]);
+    $caseState = managed_weekly_report_state($pdo, 1, 92);
+    report_mysql_check('MySQL requires the exact managed key even on a case-insensitive schedule column',
+        $caseState['state'] === 'not_set_up' && $caseState['recipient_email'] === null && $caseState['schedule_key'] === $managedKey);
+} finally {
+    $pdo->rollBack();
+}
+
 $managedPrepared = business_report_prepare_customer_schedule_from_id($pdo, 'one', $managedKey, 92,
     (int)$definitionV3['definition']['id'], $customerId, $managedContact, 'America/Los_Angeles', 3, '09:00:00',
     false, 101, MWR_REASON_PREPARED);
 $preparedRow = $managedPrepared['schedule'];
 report_mysql_check('managed non-canary preparation stays disabled under the real triggers',
     $preparedRow['status'] === 'disabled' && (int)$preparedRow['canary'] === 0 && (int)$preparedRow['version_no'] === 1);
+$beforeOn = managed_weekly_report_state($pdo, 1, 92);
+report_mysql_check('MySQL reads the prepared state and pin before ON', $beforeOn['state'] === 'off'
+    && $beforeOn['schedule_key'] === $managedKey && $beforeOn['version_no'] === 1 && $beforeOn['never_on']
+    && $beforeOn['recipient_email'] === $managedContact['recipient_email'] && $beforeOn['last_report'] === null);
+$tenantClients = managed_weekly_report_clients($pdo, 1);
+$byClient = array_column($tenantClients, null, 'client_id');
+report_mysql_check('MySQL lists the prepared client with its pin and excludes the master and other tenant',
+    ($byClient[92]['state'] ?? null) === 'off' && $byClient[92]['recipient_email'] === $managedContact['recipient_email']
+    && !isset($byClient[93]) && !isset($byClient[22])
+    && managed_weekly_report_list_for_staff($pdo, 1, 'admin', $managedConfig) === $tenantClients);
+$configuredCard = managed_weekly_report_card_state($pdo, 1, 92, $managedConfig);
+$historyCard = managed_weekly_report_card_state($pdo, 1, 92, []);
+report_mysql_check('MySQL card reads distinguish configured controls from unconfigured schedule history',
+    $configuredCard === ($beforeOn + ['configured' => true]) && $historyCard === ($beforeOn + ['configured' => false])
+    && managed_weekly_report_card_state($pdo, 2, 22, []) === null);
 $gateRow = $preparedRow + ['tenant_slug' => 'one'];
 $gateConfig = business_report_config($managedConfig);
 report_mysql_check('managed predicate admits matching MySQL evidence and refuses a substituted recipient',
@@ -1772,6 +1814,41 @@ $managedLatest = business_report_latest_schedule($pdo, 1, $managedKey);
 report_mysql_check('admin enables the prepared managed version under the real triggers',
     $staffOn['ok'] && $managedLatest['status'] === 'active' && (int)$managedLatest['version_no'] === 2
     && (int)$managedLatest['created_by_user_id'] === 102 && $managedLatest['reason'] === MWR_REASON_STAFF_ON);
+$afterOn = managed_weekly_report_state($pdo, 1, 92);
+report_mysql_check('MySQL reads the active version and its staff actor after ON', $afterOn['state'] === 'on'
+    && $afterOn['version_no'] === 2 && !$afterOn['never_on'] && $afterOn['changed_by'] === 'Admin One'
+    && $afterOn['recipient_email'] === $managedContact['recipient_email']);
+
+$archiveConfig = $managedConfig + ['generation_enabled' => true, 'delivery_enabled' => true];
+$managedReport = business_report_generate($pdo, 'one', $managedKey, $archiveConfig, $testNow);
+$lastReport = ['period_end' => $managedReport['archive']['period_end'], 'status' => 'pending'];
+report_mysql_check('MySQL card joins the newly archived period to its pending delivery', $managedReport['action'] === 'created'
+    && managed_weekly_report_card_state($pdo, 1, 92, $managedConfig)['last_report'] === $lastReport);
+$managedDelivery = business_report_deliver($pdo, (int)$managedReport['archive']['id'], $archiveConfig,
+    static fn(): array => ['outcome' => 'submitted', 'provider_http' => 202, 'outcome_code' => 'graph_accepted'], $testNow);
+$lastReport['status'] = 'submitted';
+$byClient = array_column(managed_weekly_report_clients($pdo, 1), null, 'client_id');
+report_mysql_check('MySQL list follows the delivery status for that same archived period', $managedDelivery['status'] === 'submitted'
+    && ($byClient[92]['last_report'] ?? null) === $lastReport);
+
+business_report_transition_schedule($pdo, 'one', $legacyKey, 1, 'active', 101, 'Enable legacy fixture', [
+    'schedule_keys' => [$legacyKey], 'tenant_slugs' => ['one'], 'client_keys' => ['safeharbor-client:92'],
+    'recipient_emails' => [$managedContact['recipient_email']],
+]);
+report_mysql_check('MySQL counts the second latest-active key before OFF', managed_weekly_report_state($pdo, 1, 92)['other_active_keys'] === 1);
+$staffOff = managed_weekly_report_set($pdo, 1, 92, 101, false, 0, ['managed_clients_actors' => null]);
+$afterOff = managed_weekly_report_state($pdo, 1, 92);
+report_mysql_check('MySQL OFF with invalid settings stops every active key and preserves the last report',
+    $staffOff['ok'] && $staffOff['code'] === 'off' && $afterOff['state'] === 'off'
+    && $afterOff['other_active_keys'] === 0 && $afterOff['last_report'] === $lastReport);
+foreach (['managed' => $managedKey, 'legacy' => $legacyKey] as $kind => $stoppedKey) {
+    $stopped = business_report_latest_schedule($pdo, 1, $stoppedKey);
+    report_mysql_check("MySQL appends an audited disabled version for the $kind key", $stopped['status'] === 'disabled'
+        && (int)$stopped['version_no'] === 3 && (int)$stopped['created_by_user_id'] === 101 && $stopped['reason'] === MWR_REASON_STAFF_OFF);
+}
+report_mysql_check('MySQL OFF distinguishes a bound client already off from the master',
+    managed_weekly_report_set($pdo, 1, 92, 101, false, 0, [])['code'] === 'off'
+    && managed_weekly_report_set($pdo, 1, 93, 101, false, 0, [])['code'] === 'refused');
 
 $countsBeforeReplay = $pdo->query(
     "SELECT CONCAT(
