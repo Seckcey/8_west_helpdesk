@@ -304,8 +304,8 @@ function portal_devices_error(string $reason): string
     return match ($reason) {
         'consent_required' => 'Confirm that you are authorized to add this computer before creating a setup link.',
         'operation_consent' => 'Review the check or repair and tick its confirmation before continuing.',
-        'role' => 'Your account does not have permission for this action. Business owners and admins manage computer access; employees can work with their assigned computers and viewers can read their status.',
-        'device_unavailable' => 'This computer is not currently assigned to your account or connected to this business. Ask your business owner to check access.',
+        'role' => 'Your account does not have permission for this action. Business owners and admins manage computer access; employees can work with their business\'s computers and viewers can read their status.',
+        'device_unavailable' => 'This computer is not currently connected to this business. Ask your business owner or administrator to check.',
         'device_access_unavailable' => 'This private computer link is unavailable. It may have expired, been revoked, or been used by another employee. Ask your business owner for a new link.',
         'device_access_changed' => 'That request already belongs to a different computer or account state. Check existing access before creating a new link.',
         'enrollment_limit' => 'This business has created 20 setup links in the last day. Use a link you already have, or contact support to add many computers at once.',
