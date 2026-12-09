@@ -233,7 +233,7 @@ $bc = db()->prepare(
 );
 $bc->execute([$tid, $days]);
 $billByClient = $bc->fetchAll();
-$weeklyClients = managed_weekly_report_list_for_staff(db(), tenant_id(), (string)$user['role']);
+$weeklyClients = managed_weekly_report_list_for_staff(db(), $tid, (string)$user['role']);
 
 $suitePreferences = is_array($_SESSION['suite_preferences'] ?? null) ? $_SESSION['suite_preferences'] : suite_preferences_defaults();
 $timeZone = (string)($suitePreferences['time_zone'] ?? 'UTC');
