@@ -390,13 +390,18 @@ return [
     // is recorded as submitted to the provider, never as recipient-delivered,
     // and an ambiguous outcome is terminal with no automatic retry.
     //
-    // Fresh installs and production deploys stay inert. A canary requires all
-    // three exact allowlists plus the corresponding database schedule. Client
+    // Fresh installs and production deploys stay inert. A hand-listed canary requires all
+    // four exact allowlists plus the corresponding database schedule. Client
     // keys use Safeharbor's stable internal form, not names or domains.
     'business_reports' => [
         'generation_enabled' => false,
         'delivery_enabled' => false,
         'canary_only' => true,
+        // Map each participating tenant slug to its owner or admin user id.
+        // Sending managed-client reports also requires canary_only => false.
+        'managed_clients_enabled' => false,
+        'managed_clients_enrollment_enabled' => false,
+        'managed_clients_actors' => [],
         // Required for delivery. This report-only mailbox never changes the
         // mail.graph.sender used by ticket mail and inbound Graph polling.
         'graph_sender' => '',      // normalized lowercase exact address

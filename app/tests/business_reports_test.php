@@ -295,7 +295,39 @@ report_check('default configuration is fully inert', business_report_config([]) 
     'client_keys' => [],
     'recipient_emails' => [],
     'lease_seconds' => 120,
+    'managed_clients_enabled' => false,
+    'managed_clients_enrollment_enabled' => false,
+    'managed_clients_actors' => [],
 ]);
+
+$managedDefaults = business_report_config(['managed_clients_actors' => []]);
+report_check('managed sending and enrollment default off with an empty actor map',
+    $managedDefaults['managed_clients_enabled'] === false
+    && $managedDefaults['managed_clients_enrollment_enabled'] === false
+    && $managedDefaults['managed_clients_actors'] === []);
+$managedFlags = business_report_config(['managed_clients_enabled' => 1, 'managed_clients_enrollment_enabled' => 'true']);
+report_check('only boolean true enables either managed flag, and omitted actors default empty',
+    $managedFlags['managed_clients_enabled'] === false
+    && $managedFlags['managed_clients_enrollment_enabled'] === false
+    && $managedFlags['managed_clients_actors'] === []);
+$actors = [];
+for ($i = 1; $i <= 25; $i++) $actors['tenant-' . $i] = $i;
+$managedFlags = business_report_config([
+    'managed_clients_enabled' => true, 'managed_clients_enrollment_enabled' => true,
+    'managed_clients_actors' => $actors,
+]);
+report_check('both managed flags accept true and up to 25 tenant actors are preserved',
+    $managedFlags['managed_clients_enabled'] === true
+    && $managedFlags['managed_clients_enrollment_enabled'] === true
+    && $managedFlags['managed_clients_actors'] === $actors);
+foreach ([
+    'null' => null, 'scalar' => 'one', 'list' => [101], 'invalid slug' => ['Tenant One' => 101],
+    'zero' => ['one' => 0], 'negative' => ['one' => -1], 'string id' => ['one' => '101'],
+    'boolean id' => ['one' => true], 'too many tenants' => $actors + ['extra' => 26],
+] as $case => $invalidActors) {
+    report_throws("managed actors refuse {$case}", BusinessReportValidationException::class,
+        fn() => business_report_config(['managed_clients_actors' => $invalidActors]));
+}
 
 $graphConfig = [
     'tenant_id' => 'fixture-tenant',
@@ -3179,6 +3211,217 @@ report_check('runtime DELETE grant allowlist matches every production delete pat
     'svc_support_rate',
     'tickets',
 ]);
+
+/** Exercise each admission fact against an otherwise admissible CLIENT schedule. */
+function report_managed_gate_checks(PDO $pdo, array $schedule, array $config, string $customerId): void
+{
+    $gate = static function (array $row = [], array $settings = [], string $operation = 'dry_run') use ($pdo, $schedule, $config): void {
+        business_report_assert_schedule_gate(
+            array_replace($schedule, $row), array_replace($config, $settings), $operation, $pdo
+        );
+    };
+    $before = report_database_digest($pdo);
+    $pdo->prepare('PRAGMA query_only = ON')->execute();
+    foreach (['dry_run', 'generation', 'delivery'] as $operation) $gate([], [], $operation);
+    $pdo->prepare('PRAGMA query_only = OFF')->execute();
+    report_check('all three managed gates admit with empty old lists and write nothing',
+        report_database_digest($pdo) === $before);
+    foreach ([
+        'mode off' => [[], ['managed_clients_enabled' => false]],
+        'canary-only restriction' => [[], ['canary_only' => true]],
+        'tenant missing from actors' => [[], ['managed_clients_actors' => ['two' => 201]]],
+        'unlisted canary' => [['canary' => 1], []],
+        'other enrolled tenant slug with this tenant id' => [['tenant_slug' => 'two'], []],
+        'same client id under the other enrolled tenant' => [['tenant_id' => 1, 'tenant_slug' => 'two'], []],
+        'recipient differs from snapshot' => [['recipient_email' => 'different@example.test'], []],
+    ] as $case => [$row, $settings]) {
+        report_throws("managed gate refuses {$case}", BusinessReportGateException::class, fn() => $gate($row, $settings));
+    }
+    report_throws('managed gate needs an explicitly supplied database', BusinessReportGateException::class,
+        fn() => business_report_assert_schedule_gate($schedule, $config, 'dry_run'));
+    $emptyDb = new PDO('sqlite::memory:');
+    report_check('legacy configuration skips the managed database lookup',
+        !business_report_managed_client_schedule_allowed($emptyDb, $schedule, business_report_config([])));
+    report_throws('managed gate propagates database errors', PDOException::class,
+        fn() => business_report_managed_client_schedule_allowed($emptyDb, $schedule, $config));
+
+    $tenantId = (int)$schedule['tenant_id'];
+    // Move one fact at a time, including rows with the same local client id in tenant 1.
+    foreach ([
+        'inactive customer binding' => "UPDATE suite_customer_sync_bindings SET status='inactive' WHERE tenant_id=?",
+        'customer binding for another client' => 'UPDATE suite_customer_sync_bindings SET client_id=11 WHERE tenant_id=?',
+        'key UUID differs from bound customer' =>
+            "UPDATE suite_customer_sync_bindings SET customer_id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' WHERE tenant_id=?",
+        'customer binding in another tenant' => 'UPDATE suite_customer_sync_bindings SET tenant_id=1 WHERE tenant_id=?',
+        'ID binding in another tenant' => 'UPDATE business_report_id_client_bindings SET tenant_id=1 WHERE tenant_id=?',
+        'ID binding differs from snapshot' => "UPDATE business_report_id_client_bindings SET id_tenant_key='ewid-t99' WHERE tenant_id=?",
+        'snapshot for another client' => 'UPDATE business_report_id_client_contact_snapshots SET client_id=11 WHERE tenant_id=?',
+        'snapshot in another tenant' => 'UPDATE business_report_id_client_contact_snapshots SET tenant_id=1 WHERE tenant_id=?',
+        'inconsistent contact scope' => "UPDATE business_report_contact_scope_bindings SET contact_scope='MANUAL' WHERE tenant_id=?",
+    ] as $case => $sql) {
+        $pdo->beginTransaction();
+        $pdo->prepare($sql)->execute([$tenantId]);
+        report_check("managed predicate refuses {$case}", !business_report_managed_client_schedule_allowed($pdo, $schedule, $config));
+        $pdo->rollBack();
+    }
+
+    // Preserve the matching history, contact and customer binding for each rejected key.
+    foreach ([
+        ['other prefix', 'weekly:', $customerId],
+        ['non-v4 UUID', 'managed-weekly-v3:', 'aaaaaaaa-aaaa-1aaa-8aaa-aaaaaaaaaaaa'],
+        ['master customer', 'managed-weekly-v3:', BUSINESS_REPORT_MASTER_CUSTOMER_ID],
+    ] as [$case, $prefix, $uuid]) {
+        $key = $prefix . $uuid;
+        $pdo->beginTransaction();
+        $pdo->prepare('UPDATE suite_customer_sync_bindings SET customer_id=? WHERE tenant_id=?')->execute([$uuid, $tenantId]);
+        $pdo->prepare('UPDATE business_report_schedule_versions SET schedule_key=? WHERE tenant_id=?')->execute([$key, $tenantId]);
+        $pdo->prepare('UPDATE business_report_contact_scope_bindings SET schedule_key=? WHERE tenant_id=?')->execute([$key, $tenantId]);
+        report_throws("managed gate refuses {$case}", BusinessReportGateException::class, fn() => $gate(['schedule_key' => $key]));
+        $pdo->rollBack();
+    }
+
+    $other = $pdo->prepare(
+        "INSERT INTO business_report_schedule_versions
+            (tenant_id,schedule_key,version_no,definition_version_id,client_id,recipient_email,schedule_timezone,
+             delivery_weekday,delivery_local_time,canary,status,created_by_user_id,reason)
+         SELECT ?,'other-weekly',?,definition_version_id,client_id,recipient_email,schedule_timezone,
+                delivery_weekday,delivery_local_time,canary,?,created_by_user_id,reason
+           FROM business_report_schedule_versions WHERE tenant_id=? AND id=?"
+    );
+    $pdo->beginTransaction();
+    $other->execute([1, 1, 'active', $tenantId, $schedule['id']]);
+    $gate(); // Same client id and another active key in a different tenant.
+    $other->execute([1, 2, 'disabled', $tenantId, $schedule['id']]);
+    $other->execute([$tenantId, 1, 'active', $tenantId, $schedule['id']]);
+    report_throws('another latest-active key in this tenant blocks the managed schedule',
+        BusinessReportGateException::class, fn() => $gate());
+    $other->execute([$tenantId, 2, 'disabled', $tenantId, $schedule['id']]);
+    $gate(); // A historical active version no longer blocks the client.
+    $pdo->rollBack();
+}
+
+function report_managed_weekly_checks(array $schema, string $customerId, array $contact): void
+{
+    // Let a competing generator finish after this one picks a week and before it takes its lock.
+    $pdo = new class('sqlite::memory:') extends PDO {
+        public ?Closure $beforeNextTransaction = null;
+
+        public function beginTransaction(): bool
+        {
+            $before = $this->beforeNextTransaction;
+            $this->beforeNextTransaction = null;
+            if ($before !== null) $before();
+            return parent::beginTransaction();
+        }
+    };
+    $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+    foreach ($schema as $sql) $pdo->prepare($sql)->execute();
+    $pdo->prepare("INSERT INTO tenants VALUES (1,'Other provider','two'),(2,'Tenant One','one')")->execute();
+    $pdo->prepare("INSERT INTO clients VALUES (11,2,'Canary client'),(12,2,'Managed client')")->execute();
+    $pdo->prepare("INSERT INTO users VALUES (101,2,'owner',1),(201,1,'admin',1)")->execute();
+    $pdo->prepare("INSERT INTO suite_customer_sync_bindings VALUES (2,12,?,'active')")->execute([$customerId]);
+    foreach ([1, 2, 3] as $version) {
+        $definition = business_report_publish_definition($pdo, 'one', 101, 'weekly fixture', $version);
+    }
+    $definitionId = (int)$definition['definition']['id'];
+    $key = 'managed-weekly-v3:' . $customerId;
+    $raw = report_config([
+        'managed_clients_enabled' => true, 'managed_clients_actors' => ['one' => 101, 'two' => 201],
+        'canary_only' => false, 'schedule_keys' => [], 'tenant_slugs' => [], 'client_keys' => [], 'recipient_emails' => [],
+    ]);
+    business_report_prepare_customer_schedule_from_id($pdo, 'one', $key, 12, $definitionId, $customerId,
+        $contact, 'UTC', 3, '09:00:00', false, 101, 'managed fixture');
+    $enabled = business_report_transition_schedule($pdo, 'one', $key, 1, 'active', 101, 'enable managed fixture', $raw);
+    $activationDate = $pdo->prepare('UPDATE business_report_schedule_versions SET created_at=? WHERE tenant_id=? AND id=?');
+    $activationDate->execute(['2026-09-01 00:00:00', 2, $enabled['schedule']['id']]);
+    $schedule = business_report_active_schedule($pdo, 'one', $key);
+    report_managed_gate_checks($pdo, $schedule, business_report_config($raw), $customerId);
+
+    $now = strtotime('2026-09-02 12:00:00 UTC');
+    $later = $now + 14 * 86400;
+    $beforePreview = report_database_digest($pdo);
+    $preview = business_report_generate($pdo, 'one', $key, $raw, $now, true);
+    report_check('managed dry run previews the due week without creating an archive',
+        $preview['action'] === 'dry_run' && $preview['archive']['id'] === null
+        && report_database_digest($pdo) === $beforePreview);
+    $generate = static fn() => business_report_generate($pdo, 'one', $key, $raw, $now);
+    $created = null;
+    $pdo->beforeNextTransaction = static function () use ($generate, &$created): void { $created = $generate(); };
+    $repeat = $generate();
+    $archive = $created['archive'];
+    $archiveId = (int)$archive['id'];
+    $pending = static fn(array $settings) => business_report_pending_archive_ids($pdo, $later, 10, $settings);
+    report_check('two managed generators selecting the same week return created and ignored for one archive and delivery',
+        $created['action'] === 'created' && $repeat['action'] === 'ignored'
+        && $repeat['archive'] === $archive && $pending($raw) === [$archiveId]);
+
+    $pin = $pdo->prepare('UPDATE business_report_deliveries SET recipient_email=? WHERE tenant_id=? AND archive_id=?');
+    $pin->execute(['different@example.test', 2, $archiveId]);
+    report_check('pending inventory checks the delivery recipient pin', $pending($raw) === []);
+    report_throws('delivery refuses a changed delivery pin', BusinessReportGateException::class,
+        fn() => business_report_deliver($pdo, $archiveId, $raw, static fn() => throw new LogicException('unexpected transport'), $now));
+    $pin->execute([$contact['recipient_email'], 2, $archiveId]);
+
+    $readArchive = $pdo->prepare('SELECT * FROM business_report_archives WHERE tenant_id=? AND id=?');
+    $checkDelivery = static function (array $archive, array $settings, string $suffix, string $clientName) use ($pdo, $readArchive): void {
+        $sent = [];
+        $transport = static function (string $to, string $subject, string $body) use (&$sent): array {
+            $sent[] = [$subject, $body];
+            return ['outcome' => 'submitted', 'provider_http' => 202, 'outcome_code' => 'graph_accepted'];
+        };
+        $sendAt = strtotime($archive['generated_at'] . ' UTC');
+        $result = business_report_deliver($pdo, (int)$archive['id'], $settings, $transport, $sendAt);
+        report_check('transport receives the archived subject facts and exact expected body for ' . $clientName,
+            $result['action'] === 'submitted'
+            && $sent === [['Safeharbor weekly service summary — ' . $clientName, $archive['report_text'] . $suffix]]);
+        $readArchive->execute([$archive['tenant_id'], $archive['id']]);
+        report_check('the complete archive including content_sha256 survives delivery byte-for-byte',
+            $readArchive->fetchAll(PDO::FETCH_ASSOC) === [$archive]
+            && !str_contains($archive['report_text'], 'To stop these weekly reports, contact '));
+    };
+    $suffix = "\nTo stop these weekly reports, contact Tenant One and ask us to turn them off.\n";
+    $checkDelivery($archive, $raw, $suffix, 'Managed client');
+
+    $next = business_report_generate($pdo, 'one', $key, $raw, $now + 7 * 86400);
+    $due = static fn(array $settings) => business_report_due_schedule_keys($pdo, $later, 10, $settings);
+    $off = array_replace($raw, ['managed_clients_enabled' => false]);
+    report_check('due and pending inventories include the active managed schedule only with the mode enabled',
+        $due($raw) === [['tenant_slug' => 'one', 'schedule_key' => $key]]
+        && $pending($raw) === [(int)$next['archive']['id']]
+        && $due($off) === [] && $pending($off) === []);
+    business_report_transition_schedule($pdo, 'one', $key, 2, 'disabled', 101, 'stop managed fixture');
+    report_check('a newer disabled version excludes a due managed key and its still-pending delivery',
+        $due($raw) === [] && $pending($raw) === []);
+
+    $canary = 'client-one-weekly';
+    $legacy = report_config();
+    business_report_prepare_schedule($pdo, 'one', $canary, 11, $definitionId, $legacy['recipient_emails'][0],
+        'UTC', 3, '09:00:00', true, 101, 'hand-listed fixture');
+    $activeCanary = business_report_transition_schedule($pdo, 'one', $canary, 1, 'active', 101, 'enable canary', $legacy);
+    $activationDate->execute(['2026-09-01 00:00:00', 2, $activeCanary['schedule']['id']]);
+    $canaryArchive = business_report_generate($pdo, 'one', $canary, $legacy, $now);
+    $checkDelivery($canaryArchive['archive'], $legacy, '', 'Canary client');
+    $modeOn = report_config(['managed_clients_enabled' => true]);
+    $canaryArchive = business_report_generate($pdo, 'one', $canary, $modeOn, $now + 7 * 86400);
+    $pdo->prepare("CREATE TRIGGER rename_at_lease AFTER UPDATE OF status ON business_report_deliveries
+        WHEN NEW.status='sending' BEGIN UPDATE tenants SET name='Renamed after lease' WHERE id=NEW.tenant_id; END")->execute();
+    $checkDelivery($canaryArchive['archive'], $modeOn, $suffix, 'Canary client');
+    $pdo->prepare('UPDATE tenants SET name=? WHERE id=?')->execute(['', 2]);
+    $canaryArchive = business_report_generate($pdo, 'one', $canary, $modeOn, $later);
+    $checkDelivery($canaryArchive['archive'], $modeOn,
+        "\nTo stop these weekly reports, contact your IT support team and ask them to turn them off.\n", 'Canary client');
+}
+report_managed_weekly_checks($schema, $managedCustomerId, $managedCustomerContact);
+
+report_check('the stop line trims spaces around a usable business name',
+    business_report_stop_line('  Tenant One  ') === 'To stop these weekly reports, contact Tenant One and ask us to turn them off.');
+$longName = str_repeat('é', 128);
+report_check('the stop line accepts a 128-character business name',
+    business_report_stop_line($longName) === "To stop these weekly reports, contact {$longName} and ask us to turn them off.");
+foreach (['', $longName . 'é', "Tenant\n", "Tenant\u{0085}One"] as $unsafeName) {
+    report_check('empty, oversized or control-bearing names receive the generic stop line',
+        business_report_stop_line($unsafeName) === 'To stop these weekly reports, contact your IT support team and ask them to turn them off.');
+}
 
 if ($failures > 0) {
     fwrite(STDERR, "{$failures} of {$checks} business report checks failed.\n");
