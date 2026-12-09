@@ -1764,6 +1764,12 @@ try {
     $caseState = managed_weekly_report_state($pdo, 1, 92);
     report_mysql_check('MySQL requires the exact managed key even on a case-insensitive schedule column',
         $caseState['state'] === 'not_set_up' && $caseState['recipient_email'] === null && $caseState['schedule_key'] === $managedKey);
+    $shadowRun = managed_weekly_reports_run($pdo, $managedConfig + ['managed_clients_enrollment_enabled' => true], [],
+        static fn() => ['state' => 'ok', 'evidence' => $managedContact + ['customer_id' => $customerId,
+            'source_version' => 1, 'customer_event_id' => 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa92']]);
+    report_mysql_check('MySQL worker leaves a similarly spelled key alone under the default table collation',
+        $shadowRun['counts'] === ['mismatch' => 1]
+        && (int)business_report_latest_schedule($pdo, 1, $caseVariant)['version_no'] === 1);
 } finally {
     $pdo->rollBack();
 }
@@ -1849,6 +1855,110 @@ foreach (['managed' => $managedKey, 'legacy' => $legacyKey] as $kind => $stopped
 report_mysql_check('MySQL OFF distinguishes a bound client already off from the master',
     managed_weekly_report_set($pdo, 1, 92, 101, false, 0, [])['code'] === 'off'
     && managed_weekly_report_set($pdo, 1, 93, 101, false, 0, [])['code'] === 'refused');
+
+$enrollConfig = $managedConfig + ['managed_clients_enrollment_enabled' => true];
+$workerEvidence = [];
+$workerEvidence[$customerId] = $managedContact + ['customer_id' => $customerId, 'source_version' => 1,
+    'customer_event_id' => 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa92'];
+report_mysql_check('worker fixture starts with one staff-enabled non-canary',
+    managed_weekly_report_set($pdo, 1, 92, 101, true, $afterOff['version_no'], $managedConfig)['ok']);
+foreach ([94 => 'CLIENT', 95 => 'MANUAL', 96 => 'new'] as $clientId => $scope) {
+    $uuid = sprintf('12345678-0000-4000-8000-%012d', $clientId);
+    $workerKey = managed_customer_activation_schedule_key($uuid);
+    $event = sprintf('aaaaaaaa-aaaa-4aaa-8aaa-%012d', $clientId);
+    $contact = array_replace($managedContact, ['tenant_key' => 'ewid-t' . $clientId, 'tenant_slug' => 'worker-' . $clientId,
+        'recipient_email' => "worker$clientId@example.test"]);
+    $workerEvidence[$uuid] = $contact + ['customer_id' => $uuid, 'source_version' => 1, 'customer_event_id' => $event];
+    $pdo->prepare('INSERT INTO clients (id,tenant_id,name) VALUES (?,?,?)')->execute([$clientId, 1, 'Worker fixture ' . $clientId]);
+    if ($scope === 'MANUAL') {
+        business_report_prepare_schedule($pdo, 'one', $workerKey, $clientId, (int)$definitionV3['definition']['id'],
+            $contact['recipient_email'], MANAGED_CUSTOMER_ACTIVATION_TIMEZONE, 3, '09:00:00', true, 101, 'Older manual canary');
+    }
+    $bindCustomer->execute([1, $uuid, $clientId, 'Worker fixture ' . $clientId, $event, hash('sha256', $uuid)]);
+    if ($scope === 'new') continue;
+    if ($scope === 'CLIENT') {
+        business_report_prepare_customer_schedule_from_id($pdo, 'one', $workerKey, $clientId,
+            (int)$definitionV3['definition']['id'], $uuid, $contact, MANAGED_CUSTOMER_ACTIVATION_TIMEZONE, 3, '09:00:00',
+            true, 101, 'Older client canary');
+    }
+    business_report_transition_schedule($pdo, 'one', $workerKey, 1, 'active', 101, 'Previous canary', [
+        'schedule_keys' => [$workerKey], 'tenant_slugs' => ['one'], 'client_keys' => ['safeharbor-client:' . $clientId],
+        'recipient_emails' => [$contact['recipient_email']],
+    ]);
+}
+$manualBefore = managed_weekly_report_state($pdo, 1, 95);
+$removedContact = true;
+$workerProbe = static function (string $uuid) use (&$removedContact, $customerId, $workerEvidence): array {
+    if ($removedContact && $uuid === $customerId) return ['state' => 'no_contact', 'evidence' => null];
+    if (!isset($workerEvidence[$uuid])) throw new LogicException('Unexpected customer probed');
+    return ['state' => 'ok', 'evidence' => $workerEvidence[$uuid]];
+};
+$activeKeys = $pdo->prepare("SELECT s.schedule_key FROM business_report_schedule_versions s
+    WHERE s.tenant_id=? AND s.status='active' AND NOT EXISTS (SELECT 1 FROM business_report_schedule_versions n
+    WHERE n.tenant_id=s.tenant_id AND n.schedule_key=s.schedule_key AND n.version_no>s.version_no) ORDER BY s.schedule_key");
+$activeKeys->execute([1]);
+$activeBefore = $activeKeys->fetchAll(PDO::FETCH_COLUMN);
+$protectedDigest = static function () use ($pdo): string {
+    $rows = [];
+    foreach (['business_report_archives','business_report_deliveries','business_report_delivery_attempts',
+        'customer_portal_bindings','managed_customer_activation_receipts'] as $table) {
+        $statement = $pdo->prepare("SELECT * FROM $table WHERE tenant_id=? ORDER BY id");
+        $statement->execute([1]);
+        $rows[$table] = $statement->fetchAll(PDO::FETCH_ASSOC);
+    }
+    return hash('sha256', serialize($rows));
+};
+$protectedBefore = $protectedDigest();
+$lock = $server->prepare('SELECT GET_LOCK(?,0)');
+$lock->execute(['safeharbor_managed_weekly_reports_v1']);
+report_mysql_check('second MySQL session holds the weekly worker lock', business_report_advisory_lock_state($lock->fetchColumn()) === 'acquired');
+try {
+    report_mysql_check('weekly worker skips a contended MySQL lock',
+        managed_weekly_reports_locked_run($pdo, $enrollConfig, [], $workerProbe) === ['busy' => true]);
+} finally {
+    $release = $server->prepare('SELECT RELEASE_LOCK(?)');
+    $release->execute(['safeharbor_managed_weekly_reports_v1']);
+    business_report_advisory_lock_release($release->fetchColumn());
+}
+$firstWorker = managed_weekly_reports_locked_run($pdo, $enrollConfig, [], $workerProbe);
+$activeKeys->execute([1]);
+$activeAfterFirst = $activeKeys->fetchAll(PDO::FETCH_COLUMN);
+report_mysql_check('first MySQL run only subtracts active keys and preserves archive, delivery, portal and receipt rows',
+    !array_diff($activeAfterFirst, $activeBefore) && count($activeAfterFirst) === count($activeBefore) - 2
+    && $protectedDigest() === $protectedBefore);
+$stopped = business_report_latest_schedule($pdo, 1, $managedKey);
+report_mysql_check('full MySQL worker run prepares, removes and adopts using tenant-bound reads',
+    !$firstWorker['suspicious'] && ($firstWorker['counts']['prepared'] ?? 0) === 1
+    && ($firstWorker['counts']['removed'] ?? 0) === 1 && ($firstWorker['counts']['adopted'] ?? 0) === 1
+    && count($firstWorker['clients']) === 4 && $stopped['status'] === 'disabled' && $stopped['reason'] === MWR_REASON_REMOVED
+    && business_report_id_client_contact_for_schedule($pdo, 1, (int)$stopped['id']) === null);
+$adopted = managed_weekly_report_state($pdo, 1, 94);
+$adoptedRow = business_report_latest_schedule($pdo, 1, $adopted['schedule_key']);
+$adoptedPin = business_report_id_client_contact_for_schedule($pdo, 1, (int)$adoptedRow['id']);
+report_mysql_check('real triggers allow a CLIENT canary to move to a disabled non-canary with a new contact snapshot',
+    $adopted['version_no'] === 4 && $adopted['state'] === 'off' && $adopted['canary'] === 0
+    && $adopted['reason'] === MWR_REASON_ADOPTED && (int)$adoptedPin['client_id'] === 94
+    && $adoptedPin['recipient_email'] === $adoptedRow['recipient_email'] && (int)$adoptedPin['contact_version'] === 1);
+report_mysql_check('MANUAL adoption refuses before any disable under the real scope trigger',
+    ($firstWorker['counts']['scope_refused'] ?? 0) === 1 && $manualBefore['state'] === 'on'
+    && managed_weekly_report_state($pdo, 1, 95) === $manualBefore);
+$removedContact = false;
+$secondWorker = managed_weekly_reports_locked_run($pdo, $enrollConfig, [], $workerProbe);
+$free = $server->prepare('SELECT IS_FREE_LOCK(?)');
+$free->execute(['safeharbor_managed_weekly_reports_v1']);
+report_mysql_check('weekly worker releases its lock after each real run', (int)$free->fetchColumn() === 1);
+$restored = business_report_latest_schedule($pdo, 1, $managedKey);
+$restoredPin = business_report_id_client_contact_for_schedule($pdo, 1, (int)$restored['id']);
+report_mysql_check('same address and contact version can be prepared after REMOVED under the real snapshot trigger',
+    ($secondWorker['counts']['prepared'] ?? 0) === 1 && $restored['status'] === 'disabled' && (int)$restored['canary'] === 0
+    && (int)$restored['version_no'] === (int)$stopped['version_no'] + 1 && $restored['reason'] === MWR_REASON_PREPARED
+    && (int)$restoredPin['contact_version'] === $managedContact['contact_version']
+    && $restoredPin['recipient_email'] === $managedContact['recipient_email']);
+$activeKeys->execute([1]);
+$activeAfter = $activeKeys->fetchAll(PDO::FETCH_COLUMN);
+report_mysql_check('MySQL worker preserves the latest-active subset and safe output',
+    $activeAfter === $activeAfterFirst && $protectedDigest() === $protectedBefore
+    && !str_contains(json_encode([$firstWorker,$secondWorker], JSON_THROW_ON_ERROR), '@'));
 
 $countsBeforeReplay = $pdo->query(
     "SELECT CONCAT(
