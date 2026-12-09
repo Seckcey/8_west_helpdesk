@@ -3,7 +3,10 @@
 The compatible Safeharbor consumer first deployed from
 `1294c84edb7252b8f38cb91f9c843e3bfa55cabd`; original reporting and writers were
 restored October 10, 2026, at 5:02:10 PM Pacific.
-Milepost assignment enforcement preceded this release. At Safeharbor's handoff,
+Milepost assignment enforcement preceded this release. That earlier design
+limited each employee to assigned computers. It no longer does: every person
+in a company sees every computer of that company, and assignments gate nothing
+(see Owner and employee steps). At Safeharbor's handoff,
 8 West ID invitation exposure and customer publication remained pending their
 owners. The steps below describe the paired flow, not invitations sent or
 employee/device/customer acceptance.
@@ -11,7 +14,8 @@ employee/device/customer acceptance.
 The current customer portal uses member/People labels for these accounts and
 assignments. Employees land in Westy following the
 [November 5 portal release](employee-portal-dashboard.md#november-5-release-record).
-Account invitations and computer assignment remain separate actions.
+Account invitations and computer assignment remain separate actions. A
+computer assignment no longer decides which computers a person sees.
 
 ## Owner and employee steps
 
@@ -27,8 +31,9 @@ Account invitations and computer assignment remain separate actions.
    the confirmation form and clears the fragment from the address bar. If
    JavaScript is unavailable, copy the code after #token= and paste it into
    Private access code, then choose Use this computer.
-5. The computer appears in that employee's Your devices list. Owners can revoke
-   the assignment from Computer access.
+5. The assignment is recorded, and owners can revoke it from Computer access.
+   The employee sees every computer of their company in Your devices whether
+   or not they have used a link. The assignment does not change what they see.
 
 Computer access shows steps 1 and 2 as two numbered steps under **Give a member
 access**: "The person needs their own sign-in" (with the 8 West ID shortcut where
@@ -48,9 +53,13 @@ appears only for an actual client owner/admin without that overlay: on Computer 
 in Home's **Manage {client}** card, and in Home's **Get set up** card while the client
 has no computers.
 
-Owners/admins retain access to their own business's computers. Employees operate
-only assigned computers; viewers see assigned status without gaining execution
-controls. Installation/enrollment and purchasing still need owner/admin access.
+Every customer role (owner, admin, staff and viewer) sees and opens every
+computer of its own company, in the portal, Westy Companion and device
+operations. Nobody sees another company's computers. What a role may do is still
+decided by each operation's own role check. Viewers are chat-only and cannot
+act. Only owners and admins issue or revoke computer assignments, which remain
+available but limit nothing. Installation/enrollment and purchasing still need
+owner/admin access.
 Existing personal Allow/Deny settings, Stop and recovery behavior remain intact.
 Work-from-home remote access is a separate future feature.
 
@@ -59,8 +68,8 @@ Work-from-home remote access is a separate future feature.
 The browser never chooses the provider, customer, immutable subject or identity
 realm. Safeharbor derives those from its current authenticated binding and
 rechecks the binding after the service call. The employee display name also
-comes from that session; it is only a label. Milepost enforces current ownership
-and assignment again for lists, direct requests and native delivery.
+comes from that session; it is only a label. Milepost enforces the current company
+boundary again for lists, direct requests and native delivery.
 
 Access-link creation is idempotent for one form request. The credential appears
 once; replay reports the existing link without rotating it. If a response is
@@ -186,17 +195,17 @@ customer issuance.
 Release order is Milepost's reviewed assignment schema, readiness and enforcement
 first, the complete compatible Safeharbor consumer second, and 8 West ID's
 reviewed invitation schema/source exposure last. Confirm Milepost's current
-same-customer, immutable-principal enforcement for lists, direct operations,
+same-company, immutable-principal enforcement for lists, direct operations,
 results and native delivery before exposing employee invitations. Safeharbor
 adds no schema, provider credential, roster service or live account migration.
-Existing employees/viewers have no automatic computer grants; their owners must
-assign access.
+In that original design, existing employees/viewers had no automatic computer
+grants and owners had to assign access. That is no longer needed.
 
 Rollback removes ID invitation exposure first, before either compatible consumer
 is reverted. Retain assignment and invitation history and compatible Milepost
 enforcement: an older Milepost version can restore broader historical visibility.
-The release owner must verify that the exact inverse preserves employee/viewer
-boundaries; this document does not authorize a migration or live activation.
+The release owner must verify that the exact inverse preserves company
+boundaries and role checks; this document does not authorize a migration or live activation.
 
 Clock-first dependency `aa35b6e7b94c60ccf8b8c31aba8cb28834115ef1` supplies the
 accepted optional `computer_time` consumer. This work preserves its nullable,
