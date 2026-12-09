@@ -126,12 +126,12 @@ settings_check(!str_contains($html,'customer-billing.php') && !str_contains($htm
 $c=$context; $c['identity']['role']='client_staff';
 $html = $home($c, null, null, null);
 settings_check(str_contains($html,'We can’t show your support requests right now.') && str_contains($html,'We can’t show your computers right now.')
-    && str_contains($html,'>Open Your devices</a>') && !str_contains($html,'No support requests yet.') && !str_contains($html,'No computers are assigned'),
+    && str_contains($html,'>Open Your devices</a>') && !str_contains($html,'No support requests yet.') && !str_contains($html,'No computers are connected'),
     'unavailable requests and computers are said so, never shown as none');
 $c['identity']['role']='client_viewer';
 $html = $home($c, ['client'=>['name'=>'Synthetic Client'],'counts'=>['open'=>0,'in_progress'=>0,'waiting'=>0,'resolved'=>0],'tickets'=>[]], ['items'=>[],'next_after'=>null]);
 settings_check(!str_contains($html,'home-reply-heading') && str_contains($html,'No support requests yet.') && str_contains($html,'Requests opened under your account will appear here.')
-    && str_contains($html,'No computers are assigned to you yet.') && !str_contains($html,'href="/portal/new.php"'),
+    && str_contains($html,'No computers are connected for your business yet.') && !str_contains($html,'href="/portal/new.php"'),
     'viewer empty states are helpful and honest, with no empty reply section and no create action');
 if (is_string($out) && is_dir($out)) file_put_contents($out.'/settings-home-empty-dark.html',str_replace('data-theme="light"','data-theme="dark"',$html));
 $c=$context; $c['identity']['role']='tech'; $c['identity']['customer_access']=['role'=>'client_admin'];
