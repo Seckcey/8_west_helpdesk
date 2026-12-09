@@ -10,6 +10,7 @@
  */
 declare(strict_types=1);
 require_once __DIR__ . '/ticket_page.php';
+require_once __DIR__ . '/managed_weekly_reports.php';
 
 /** The periods the page offers, in days. The middle one is where the page opens. */
 const REPORT_PERIODS = [7, 30, 90];
@@ -284,4 +285,27 @@ function report_time_by_client(array $rows, int $days): string
             . '</span><span class="report-row-value">' . ticket_minutes_label((int)$row['min_total']) . '</span></a>';
     }
     return $html . '</div><p class="page-note">Approved billable time. Corrections are included.</p>';
+}
+
+function report_weekly_clients(array $rows): string
+{
+    $counts = array_count_values(array_column($rows, 'state'));
+    $html = '<h2 class="rail-label">Weekly client reports</h2><p class="page-note">'
+        . h((string)($counts['on'] ?? 0)) . ' on, ' . h((string)($counts['off'] ?? 0)) . ' off, '
+        . h((string)($counts['not_set_up'] ?? 0)) . ' with no weekly report address.</p>';
+    if (!$rows) return $html;
+    // Keep the query's client-name order within each group.
+    usort($rows, static fn(array $a, array $b): int => ($b['state'] === 'not_set_up') <=> ($a['state'] === 'not_set_up'));
+    $html .= '<div class="card report-table-card"><table class="report-table"><caption class="sr-only">Weekly client reports</caption>'
+        . '<thead><tr><th scope="col">Client</th><th scope="col">Weekly report</th><th scope="col">Sends to</th>'
+        . '<th scope="col">Last change</th><th scope="col">Last report (period end)</th></tr></thead><tbody>';
+    foreach ($rows as $row) {
+        $history = managed_weekly_report_change_text($row);
+        $html .= '<tr><th scope="row"><a class="link" href="' . h('/client.php?id=' . (int)$row['client_id']) . '">'
+            . h(managed_weekly_report_staff_text($row['client_name'])) . '</a></th><td data-label="Weekly report">' . h(managed_weekly_report_state_label($row['state'])) . '</td>'
+            . '<td data-label="Sends to">' . h($row['recipient_email'] ?? '—') . '</td>'
+            . '<td data-label="Last change">' . h($history === '' ? '—' : $history) . '</td>'
+            . '<td data-label="Last report (period end)">' . h(isset($row['last_report']) ? managed_weekly_report_last_text($row['last_report']) : '—') . '</td></tr>';
+    }
+    return $html . '</tbody></table></div>';
 }

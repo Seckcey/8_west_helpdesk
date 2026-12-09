@@ -11,6 +11,7 @@
  */
 declare(strict_types=1);
 require_once __DIR__ . '/ticket_page.php';
+require_once __DIR__ . '/managed_weekly_reports.php';
 
 /** How many resolved tickets one page of the client's list holds. */
 const CLIENT_RESOLVED_PAGE_SIZE = 25;
@@ -153,4 +154,44 @@ function client_contact_row(array $contact, int $clientId, string $csrfField): s
         . '<input type="hidden" name="contact_id" value="' . (int)$contact['id'] . '">'
         . '<button type="submit" class="btn-ghost contact-remove" aria-label="' . h('Remove ' . $name) . '">Remove</button>'
         . '</form></details></div>';
+}
+
+/** The CSRF field is the trusted markup from csrf_field(). Only a fixed notice is displayed. */
+function client_weekly_report_card(array $state, bool $canChange, int $clientId, string $csrfField, string $noticeCode = ''): string
+{
+    if ($state['state'] === 'not_linked') return '';
+    $label = managed_weekly_report_state_label($state['state']);
+    $html = '<div class="rail-label">Weekly report: ' . h($label) . '</div><div class="card rail-list">';
+    $notice = managed_weekly_report_notice($noticeCode);
+    if ($notice !== null) {
+        $html .= in_array($noticeCode, ['on', 'off'], true)
+            ? '<p class="rail-list-item field-help" role="status">' . h($notice) . '</p>'
+            : '<p class="rail-list-item form-error" role="alert">' . h($notice) . '</p>';
+    }
+    $recipient = (string)($state['recipient_email'] ?? '');
+    if ($recipient !== '') $html .= '<p class="rail-list-item">Sends to ' . h($recipient) . '</p>';
+    if ($state['state'] === 'not_set_up') {
+        $html .= '<p class="rail-list-item field-help">No weekly report address has been confirmed from 8 West ID yet. Add one there; it shows here within the hour.</p>';
+    }
+    $history = managed_weekly_report_change_text($state);
+    if ($history !== '') $html .= '<p class="rail-list-item field-help">' . h($history) . '</p>';
+    if (isset($state['last_report'])) {
+        $html .= '<p class="rail-list-item">Last report (period end): ' . h(managed_weekly_report_last_text($state['last_report'])) . '</p>';
+    }
+    $otherActive = $state['other_active_keys'] > 0;
+    if ($otherActive) $html .= '<p class="rail-list-item field-help">Another weekly report schedule is on for this client.</p>';
+    $stop = $state['state'] === 'on' || $otherActive;
+    $canStart = $state['state'] === 'off' && ($state['configured'] ?? true) && $recipient !== ''
+        && ($state['canary'] ?? 0) === 0 && ($state['status'] ?? 'active') === 'active'
+        && !in_array($state['reason'], [MWR_REASON_REMOVED, MWR_REASON_CONFLICT], true);
+    if ($canChange && ($stop || $canStart)) {
+        $html .= '<form class="rail-list-item" method="post" action="' . h(client_url($clientId)) . '">'
+            . $csrfField . '<input type="hidden" name="action" value="weekly_report">'
+            . '<input type="hidden" name="turn" value="' . ($stop ? 'off' : 'on') . '">'
+            . '<input type="hidden" name="expected_version" value="' . h((string)$state['version_no']) . '">'
+            . ($stop ? '' : '<p class="field-help">The report will go to ' . h($recipient) . ' every Wednesday.</p>')
+            . '<button type="submit" class="' . ($stop ? 'btn-secondary' : 'btn-primary') . '">'
+            . ($stop ? 'Turn off' : 'Turn on') . '</button></form>';
+    }
+    return $html . '</div>';
 }

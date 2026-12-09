@@ -485,6 +485,32 @@ turn reports off. Delivery adds this footer before claiming its lease. The
 portal displays the original report text, and the content hash covers the
 archived metrics and text.
 
+### Staff controls and report status
+
+On a linked client’s page, the **Weekly report** card appears below Contacts
+when the tenant is in `managed_clients_actors` or the client has report schedule
+history. The master customer has no card. **Not set up** means the managed key
+has no schedule yet. **Off** and **On** reflect its latest version. The card
+shows the pinned recipient, the reason, time and staff name for the last change,
+and the most recent report period and delivery status when available.
+
+An active owner or admin can turn on the prepared schedule at the version shown
+on the form. A newer version requires a fresh look at the recipient. Removed or
+conflicting address evidence and another active key also block the change.
+**Turn off** disables every active report schedule for that tenant and client,
+including older keys, even if the reporting switches are off or the settings
+are invalid. Each transition records the signed-in staff user and reason.
+Turning reports back on leaves pending deliveries from an earlier version
+ineligible. Technicians can read the card.
+
+Owners and admins of a tenant in `managed_clients_actors` also see **Weekly
+client reports** on Reports. It counts clients in each state and lists clients
+without a prepared schedule first. The last report comes from the client’s
+most recent archived period across its schedules. **Submitted** records that
+the mail provider accepted the message. If settings are missing or invalid,
+the list is hidden and clients with report history keep their card and stop
+control for any active schedule.
+
 ## Operator workflow
 
 Run migrations only through the trigger-capable operator after a protected,

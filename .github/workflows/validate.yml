@@ -277,6 +277,7 @@ jobs:
           php app/tests/time_entry_adjustments_test.php
           php app/tests/coastmark_time_export_test.php
           php app/tests/business_reports_test.php
+          php app/tests/managed_weekly_reports_test.php
           php app/tests/id_report_contacts_test.php
           php app/tests/managed_customer_id_evidence_test.php
           php app/tests/managed_customer_activation_test.php

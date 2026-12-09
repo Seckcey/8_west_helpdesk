@@ -5,6 +5,7 @@ declare(strict_types=1);
 if (PHP_SAPI !== 'cli') exit(1);
 
 require_once __DIR__ . '/../lib/business_reports.php';
+require_once __DIR__ . '/../lib/managed_weekly_reports.php';
 require_once __DIR__ . '/../lib/time_entry_adjustments.php';
 
 $database = getenv('SAFEHARBOR_REPORT_TEST_DB') ?: 'safeharbor_report_test';
@@ -1725,6 +1726,52 @@ report_mysql_check(
     'v2 adjustment-first archived cutoff reproduces exact included-adjustment metrics',
     $v2AdjustmentFirstRecomputed === $v2AdjustmentFirstMetrics,
 );
+
+$customerId = '77777777-7777-4777-8777-777777777777';
+$managedKey = managed_customer_activation_schedule_key($customerId);
+$pdo->prepare('INSERT INTO clients (id,tenant_id,name) VALUES (?,?,?)')->execute([92, 1, 'Managed switch fixture']);
+$pdo->prepare("INSERT INTO suite_customer_sync_bindings
+    (tenant_id,customer_id,client_id,source_version,display_name,status,last_event_id,last_occurred_at,last_request_sha256)
+    VALUES (?,?,?,1,?,'active',?,UTC_TIMESTAMP(),?)")->execute([
+        1, $customerId, 92, 'Managed switch fixture', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa92', str_repeat('a', 64),
+    ]);
+$managedConfig = ['managed_clients_enabled' => true, 'managed_clients_actors' => ['one' => 101], 'canary_only' => false];
+$managedContact = [
+    'tenant_key' => 'ewid-t92', 'tenant_slug' => 'managed-switch', 'contact_version' => 1,
+    'recipient_email' => 'fixture@example.test', 'generated_at' => '2026-09-01T00:00:00Z',
+    'generated_at_db' => '2026-09-01 00:00:00', 'request_nonce_sha256' => str_repeat('7', 64), 'response_sha256' => str_repeat('8', 64),
+];
+$managedPrepared = business_report_prepare_customer_schedule_from_id($pdo, 'one', $managedKey, 92,
+    (int)$definitionV3['definition']['id'], $customerId, $managedContact, 'America/Los_Angeles', 3, '09:00:00',
+    false, 101, MWR_REASON_PREPARED);
+$preparedRow = $managedPrepared['schedule'];
+report_mysql_check('managed non-canary preparation stays disabled under the real triggers',
+    $preparedRow['status'] === 'disabled' && (int)$preparedRow['canary'] === 0 && (int)$preparedRow['version_no'] === 1);
+$gateRow = $preparedRow + ['tenant_slug' => 'one'];
+$gateConfig = business_report_config($managedConfig);
+report_mysql_check('managed predicate admits matching MySQL evidence and refuses a substituted recipient',
+    business_report_managed_client_schedule_allowed($pdo, $gateRow, $gateConfig)
+    && !business_report_managed_client_schedule_allowed($pdo, array_replace($gateRow, ['recipient_email' => 'other@example.test']), $gateConfig));
+
+// Bypass the PHP role check only in this fixture, to exercise the database actor check itself.
+$directManagedOn = $pdo->prepare("INSERT INTO business_report_schedule_versions
+    (tenant_id,schedule_key,version_no,definition_version_id,client_id,recipient_email,schedule_timezone,
+     delivery_weekday,delivery_local_time,canary,status,created_by_user_id,reason)
+    VALUES (?,?,2,?,?,?, ?,3,'09:00:00',0,'active',?,?)");
+$actorRejected = false;
+try {
+    $directManagedOn->execute([1, $managedKey, $preparedRow['definition_version_id'], 92, $preparedRow['recipient_email'],
+        $preparedRow['schedule_timezone'], 103, MWR_REASON_STAFF_ON]);
+} catch (PDOException $error) {
+    $actorRejected = (string)$error->getCode() === '45000';
+}
+report_mysql_check('MySQL trigger itself refuses technician ON', $actorRejected
+    && (int)business_report_latest_schedule($pdo, 1, $managedKey)['version_no'] === 1);
+$staffOn = managed_weekly_report_set($pdo, 1, 92, 102, true, 1, $managedConfig);
+$managedLatest = business_report_latest_schedule($pdo, 1, $managedKey);
+report_mysql_check('admin enables the prepared managed version under the real triggers',
+    $staffOn['ok'] && $managedLatest['status'] === 'active' && (int)$managedLatest['version_no'] === 2
+    && (int)$managedLatest['created_by_user_id'] === 102 && $managedLatest['reason'] === MWR_REASON_STAFF_ON);
 
 $countsBeforeReplay = $pdo->query(
     "SELECT CONCAT(
