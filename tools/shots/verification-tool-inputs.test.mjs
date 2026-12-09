@@ -53,6 +53,10 @@ const productionTargets = [
   'https://safeharbor.8westit.com:443',
   'https://safeharbor.8westit.com.',
   'http://qa.safeharbor.8westit.com:8080',
+  'https://safeharbor%2E8westit.com',
+  'https://safeharbor。8westit.com',
+  'http://safeharbor.8westit.com:8080',
+  'https://safeharbor.8westit.com..',
 ];
 const invalidTargets = [
   'not a url', 'ftp://localhost', 'http://localhost:8080/login.php',

@@ -14,7 +14,7 @@ export function verificationTarget(variable, value) {
   } catch {
     return refusal;
   }
-  const hostname = url.hostname.toLowerCase().replace(/\.$/, '');
+  const hostname = url.hostname.toLowerCase().replace(/\.+$/, '');
   if (hostname === '8westit.com' || hostname.endsWith('.8westit.com')) return refusal;
   return { origin: url.origin };
 }

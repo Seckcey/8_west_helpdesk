@@ -17,7 +17,7 @@ variable names remain distinct for compatibility with existing invocations.
 
 Both tools refuse URLs with a path (even `/`), query, fragment or embedded
 credentials. They also refuse `8westit.com` and every subdomain on any port.
-The hostname comparison ignores case and one trailing dot. There is no
+The hostname comparison ignores case and all trailing dots. There is no
 override. Use a local or disposable test copy.
 
 Install the tools' existing Playwright dependencies through the established
