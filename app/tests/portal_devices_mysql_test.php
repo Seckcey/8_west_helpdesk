@@ -220,8 +220,37 @@ $bad=$ttyDevices;$bad['items'][0]['terminal_capabilities']['user']['extra']='any
 check(refused(static fn()=>portal_devices_result('devices',$bad)),'TTY projection rejects unknown capability fields');
 $bad=$ttyDevices;$bad['items'][0]['terminal_capabilities']['system']['observed_at']=gmdate('Y-m-d\TH:i:s\Z');
 check(refused(static fn()=>portal_devices_result('devices',$bad)),'unsupported TTY cannot carry a misleading fresh observation');
-$bad=$ttyDevices;$bad['items'][0]['terminal_capabilities']['user']['expires_at']=gmdate('Y-m-d\TH:i:s\Z',time()+16);
-check(refused(static fn()=>portal_devices_result('devices',$bad)),'TTY projection cannot widen native freshness');
+$ttyObserved=time();
+$ttyAt=static fn(int $seconds):string=>gmdate('Y-m-d\TH:i:s\Z',$ttyObserved+$seconds);
+$freshTty=$devices;
+$freshTty['items'][0]['terminal_capabilities']=[
+    'user'=>['tty_supported'=>true,'observed_at'=>$ttyAt(0),'expires_at'=>$ttyAt(15)],
+    'system'=>['tty_supported'=>true,'observed_at'=>$ttyAt(0),'expires_at'=>$ttyAt(35)]];
+check(portal_devices_result('devices',$freshTty)===$freshTty,'user and SYSTEM TTY remain supported at their 15 and 35 second limits');
+$bad=$freshTty;$bad['items'][0]['terminal_capabilities']['system']['expires_at']='not-a-date';
+check(refused(static fn()=>portal_devices_result('devices',$bad)),'a malformed TTY timestamp still refuses the device list');
+$ttyLog=tempnam(sys_get_temp_dir(),'portal-devices-tty-');$ttyPreviousLog=ini_set('error_log',$ttyLog);
+try{
+    foreach([['system',36],['user',-1],['user',16],['system',0]] as [$ttyContext,$seconds]){
+        $bad=$freshTty;$bad['items'][0]['terminal_capabilities'][$ttyContext]['expires_at']=$ttyAt($seconds);
+        $expected=$freshTty;$expected['items'][0]['terminal_capabilities'][$ttyContext]=['tty_supported'=>false,'observed_at'=>null,'expires_at'=>null];
+        check(portal_devices_result('devices',$bad)===$expected,'a TTY window of '.$seconds.' seconds closes only '.$ttyContext.' and preserves the list');
+        $ttyMessages=file_get_contents($ttyLog);
+        check(substr_count($ttyMessages,'[safeharbor-portal-devices] capability_window_exceeded context='.$ttyContext)===1,'invalid TTY windows log once per request for '.$ttyContext);
+    }
+    check(substr_count($ttyMessages,'capability_window_exceeded')===2,'repeated invalid windows produce no extra warnings');
+}finally{ini_set('error_log',$ttyPreviousLog);unlink($ttyLog);}
+$ttyTransport=static fn($url,$body,$headers)=>['status'=>200,'body'=>json_encode(['contract'=>PORTAL_DEVICES_CONTEXT,'ok'=>true,'result'=>$freshTty],JSON_THROW_ON_ERROR)];
+check(portal_devices_request($pdo,$a,'devices',['after'=>0],$ttyTransport)===$freshTty,'the device request returns the list with a 35 second SYSTEM capability');
+$ttyContract=file_get_contents(__DIR__.'/fixtures/milepost_terminal_capability_windows_v1.json');
+// Milepost mirror docs/contracts/terminal_capability_windows_v1.json — change both repos together, Safeharbor widens first.
+check(hash('sha256',$ttyContract)==='329794bb14bdcdd2661254b4cf28643dac220e46913303f547dd5bffd4442fc1','the mirrored TTY window contract has the agreed bytes');
+check(json_decode($ttyContract,true,8,JSON_THROW_ON_ERROR)===['contract'=>PORTAL_DEVICES_CONTEXT,'terminal_capability_window_seconds'=>PORTAL_DEVICES_TTY_WINDOW_SECONDS],
+    'the device contract and TTY limits match the mirrored fixture');
+$ttyEntry=[];
+$ttyResult=portal_westy_tool_call($pdo,$a,['name'=>'list_computers','call_id'=>'call_list','arguments'=>'{}'],str_repeat('a',32),$ttyEntry,static function():void{},$ttyTransport);
+check($ttyEntry['state']==='complete'&&$ttyResult['items'][0]['reference']===$freshTty['items'][0]['reference']
+    &&$ttyResult['items'][0]['terminal_capabilities']===$freshTty['items'][0]['terminal_capabilities'],'list_computers completes with the 35 second SYSTEM capability');
 $bad=$ttyDevices;$bad['items'][0]['terminal_capabilities']['user']['observed_at']=gmdate('Y-m-d\TH:i:s\Z',time()-16);
 $bad['items'][0]['terminal_capabilities']['user']['expires_at']=gmdate('Y-m-d\TH:i:s\Z',time()-1);
 check(portal_devices_result('devices',$bad)['items'][0]['terminal_capabilities']['user']===['tty_supported'=>false,'observed_at'=>null,'expires_at'=>null],'expired TTY capability is removed before model or UI disclosure');
