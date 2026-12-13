@@ -15,6 +15,7 @@ function cfg(string $key, mixed $default = null): mixed
     return $settings[$key] ?? $default;
 }
 function portal_csrf_token(): string { return str_repeat('c', 64); }
+function portal_csrf_valid(mixed $sent): bool { return $sent === portal_csrf_token(); }
 function portal_action_nonce(string $purpose, ?int $now = null): string { return hash('sha256', $purpose); }
 require_once __DIR__ . '/../lib/portal_data.php';
 require_once __DIR__ . '/../lib/portal_devices_render.php';
@@ -47,9 +48,9 @@ $devices = ['items' => [$front, $warehouse], 'next_after' => 2];
 $none = ['items' => [], 'next_after' => null];
 $link = ['reference' => str_repeat('e', 32), 'state' => 'ready', 'created_at' => gmdate('Y-m-d\TH:i:s\Z', time() - 600)];
 $download = ['download_url' => 'https://support.example.test/download.php?t=' . str_repeat('f', 48), 'expires_at' => gmdate('Y-m-d\TH:i:s\Z', time() + 86400)];
-$page = static function (array $context, ?array $devices, array $links = [], ?array $download = null, ?string $notice = null, int $after = 0): string {
+$page = static function (array $context, ?array $devices, array $links = [], ?array $download = null, ?string $notice = null, int $after = 0, ?array $wfh = null): string {
     ob_start();
-    portal_render_devices($context, $devices, $links, null, $download, $notice, null, null, null, $after);
+    portal_render_devices($context, $devices, $links, null, $download, $notice, null, null, null, $after, $wfh);
     $html = (string)ob_get_clean();
     return (string)substr($html, (int)strpos($html, '<main'), (int)strpos($html, '</main>') - (int)strpos($html, '<main'));
 };
@@ -233,6 +234,23 @@ add_check('names, states and help text from the device service are escaped',
     && str_contains($hostile, '&lt;script&gt;alert(1)&lt;/script&gt;'));
 add_check('no inline style, inline script or inline handler anywhere on the page, as its Content Security Policy requires',
     ! preg_match('/\sstyle\s*=|<style|<script(?![^>]*\ssrc=)|\son[a-z]+\s*=/i', $main . $adding . $first . $read));
+
+require __DIR__ . '/portal_frontera_device_cases.php';
+portal_frontera_device_checks('add_check', $settings);
+$choice = str_repeat('9b', 16);
+$wfh = $page($owner, $devices, wfh: ['choices' => [['label' => '<Office> café', 'choice' => $choice]]]);
+preg_match('~<section class="portal-device-setup" aria-labelledby="work-from-home-heading">.*?</section>~s', $wfh, $wfhSection);
+add_check('WFH is absent by default and groups escaped labels and the one-use form in a separate card',
+    !str_contains($main, 'work-from-home-heading') && str_contains($wfh, 'id="computers-heading"')
+    && str_contains($wfhSection[0] ?? '', '&lt;Office&gt; café') && !str_contains($wfh, '<Office>')
+    && str_contains($wfhSection[0] ?? '', 'href="/portal/new.php"')
+    && str_contains($wfhSection[0] ?? '', '<form method="post" action="/portal/devices.php">')
+    && str_contains($wfhSection[0] ?? '', 'name="choice" value="' . $choice . '"')
+    && !preg_match('~data-device|name="reference"|wfh_check\?~i', $wfhSection[0] ?? ''));
+add_check('WFH distinguishes an empty result from a failed read without changing ordinary company device support',
+    str_contains($page($owner, $devices, wfh: ['choices' => []]), 'No assigned computers are available right now.')
+    && str_contains($page($owner, $devices, wfh: ['choices' => null]), 'We couldn’t check your assigned computers.')
+    && str_contains($page($owner, $devices, wfh: ['choices' => null]), 'Front desk computer'));
 
 ob_end_flush();
 echo "Portal add a computer: {$checks} checks, {$failures} failures\n";

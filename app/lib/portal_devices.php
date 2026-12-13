@@ -3,6 +3,7 @@
 declare(strict_types=1);
 require_once __DIR__ . '/portal_data.php';
 require_once __DIR__ . '/portal_access.php';
+require_once __DIR__ . '/portal_frontera.php';
 
 const PORTAL_DEVICES_ENDPOINT = 'https://support.8westit.com/api/svc/customer_portal.php';
 const PORTAL_DEVICES_CONTEXT = 'safeharbor-customer-devices-v1';
@@ -57,7 +58,13 @@ function portal_devices_transport(string $endpoint, string $body, array $headers
 {
     $ch = curl_init($endpoint); $response = ''; $tooLarge = false;
     $request=json_decode($body,true);
-    $timeout=is_array($request) && str_starts_with((string)($request['action']??''),'security_')?90:12;
+    $action = (string)($request['action'] ?? '');
+    $timeout = match (true) {
+        $action === 'wfh_stop' => 6,
+        str_starts_with($action, 'wfh_') => 4,
+        str_starts_with($action, 'security_') => 90,
+        default => 12,
+    };
     curl_setopt_array($ch, [CURLOPT_POST=>true, CURLOPT_POSTFIELDS=>$body,
         CURLOPT_HTTPHEADER=>$headers, CURLOPT_CONNECTTIMEOUT=>3, CURLOPT_TIMEOUT=>$timeout,
         CURLOPT_FOLLOWLOCATION=>false, CURLOPT_PROTOCOLS=>CURLPROTO_HTTPS,
@@ -73,14 +80,37 @@ function portal_devices_transport(string $endpoint, string $body, array $headers
     } finally { curl_close($ch); }
 }
 
-function portal_devices_request(PDO $pdo, array $context, string $action, array $input, ?callable $transport = null, ?callable $accessTransport=null): array
-{
-    if (!in_array($action, ['devices','enrollments','enrollment_create','enrollment_download','enrollment_revoke',
+function portal_devices_request(
+    PDO $pdo,
+    array $context,
+    string $action,
+    array $input,
+    ?callable $transport = null,
+    ?callable $accessTransport = null,
+    ?string $expectedWfhScope = null,
+): array {
+    $wfhSession = in_array($action, PORTAL_FRONTERA_WFH_SESSION_ACTIONS, true);
+    $wfh = $wfhSession || in_array($action, ['wfh_devices', 'wfh_check'], true);
+    if (!$wfh && !in_array($action, ['devices','enrollments','enrollment_create','enrollment_download','enrollment_revoke',
         'device_access_list','device_access_create','device_access_redeem','device_access_revoke',
         'operations','health_start','temp_start','repair_propose','repair_approve','operation_cancel',
         'security_orders','security_review','security_accept','security_continue','security_install','security_refresh',
         'protection_request','employee_protection_choices','employee_protection_request','employee_protection_status'], true)) {
         throw new PortalDevicesException('invalid_request', 400);
+    }
+    if ($wfh) {
+        $valid = match ($action) {
+            'wfh_devices' => $input === [],
+            'wfh_check', 'wfh_connect' => portal_devices_keys($input, ['reference'])
+                && portal_frontera_wfh_reference($input['reference']),
+            default => portal_devices_keys($input, ['reference', 'attempt'])
+                && portal_frontera_wfh_reference($input['reference']) && portal_frontera_wfh_token($input['attempt']),
+        };
+        if (!$valid) throw new PortalDevicesException('invalid_request', 400);
+        if (!portal_frontera_wfh_can_list($context)) throw new PortalDevicesException('role', 403);
+        if (!portal_frontera_wfh_enabled() || ($wfhSession && !portal_frontera_wfh_sessions_enabled())) {
+            throw new PortalDevicesException('service_unavailable');
+        }
     }
     if (in_array($action, ['protection_request','employee_protection_choices','employee_protection_request','employee_protection_status'], true)) {
         // The customer's own owner or admin, never delegated access. A request installs nothing; choosing an employee grants them nothing.
@@ -121,14 +151,28 @@ function portal_devices_request(PDO $pdo, array $context, string $action, array 
     if (in_array($action,['operations','health_start','temp_start','repair_propose','repair_approve','operation_cancel'],true)
         && (cfg('portal_devices',[])['diagnostics_enabled']??false)!==true) throw new PortalDevicesException('operation_unavailable');
     $config = portal_devices_config(); $scope = portal_devices_scope($pdo, $context, $accessTransport);
+    $wfhScope = $wfh ? hash('sha256', serialize($scope)) : null;
+    if ($wfh && ($action !== 'wfh_devices' || $expectedWfhScope !== null) && $expectedWfhScope !== $wfhScope) {
+        throw new PortalDevicesException('sign_in', 401);
+    }
     $body = json_encode(['action'=>$action,'scope'=>$scope,'input'=>$input], JSON_THROW_ON_ERROR);
     if (strlen($body) > 4096) throw new PortalDevicesException('invalid_request', 400);
     $timestamp = (string)time(); $nonce = bin2hex(random_bytes(16));
     $preimage = PORTAL_DEVICES_CONTEXT . "\nPOST\n/api/svc/customer_portal.php\n" . $timestamp . "\n" . $nonce . "\n" . hash('sha256', $body);
     $headers = ['Content-Type: application/json', 'X-Portal-Timestamp: ' . $timestamp, 'X-Portal-Nonce: ' . $nonce,
         'X-Portal-Signature: ' . hash_hmac('sha256', $preimage, $config['secret'])];
-    $response = ($transport ?? 'portal_devices_transport')($config['endpoint'], $body, $headers);
+    try {
+        $response = ($transport ?? 'portal_devices_transport')($config['endpoint'], $body, $headers);
+    } catch (Throwable $error) {
+        if ($wfh && portal_devices_scope($pdo, $context, $accessTransport) !== $scope) {
+            throw new PortalDevicesException('sign_in', 401);
+        }
+        throw $error;
+    }
     if (portal_devices_scope($pdo, $context, $accessTransport) !== $scope) throw new PortalDevicesException('sign_in', 401);
+    if ($action === 'wfh_devices') return portal_frontera_wfh_result($response) + ['scope' => $wfhScope];
+    if ($action === 'wfh_check') return portal_frontera_wfh_checked_result($response);
+    if ($wfhSession) return portal_frontera_wfh_session_result($action, $response);
     try { $data = json_decode($response['body'] ?? '', true, 16, JSON_THROW_ON_ERROR); }
     catch (JsonException) { throw new PortalDevicesException('service_unavailable'); }
     if (($response['status'] ?? 0) !== 200 || !is_array($data) || ($data['ok'] ?? null) !== true) {
