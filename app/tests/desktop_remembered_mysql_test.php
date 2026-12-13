@@ -288,6 +288,14 @@ $shorten=$pdo->prepare('UPDATE portal_desktop_handoffs SET created_at=UTC_TIMEST
     expires_at=UTC_TIMESTAMP()+INTERVAL 10 SECOND WHERE handoff_id=?');
 $ended=$saved;
 $saved=remembered_new();[$id,$proof]=remembered_pair();
+$early=new class("mysql:host=$host;port=$port;dbname=$schema;charset=utf8mb4",$user,$pass,
+    [PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]) extends PDO {
+    public function beginTransaction():bool{throw new PDOException('fixture');}
+};
+$shorten->execute([$id]);
+remembered_check(portal_desktop_remembered_resume($early,$id,$proof,$saved['token'],null,null,$kept,$wait)==='later'
+    &&$wait===15&&$kept===null&&$lifetime($id)===1450&&portal_local_identity()===null,'pending handoff retries without extension before record lookup');
+$early=null;
 $shorten->execute([$id]);
 foreach([[bin2hex(random_bytes(32)),$saved['token']],[$proof,$ended['token']],[$proof,bin2hex(random_bytes(32))]] as [$given,$cookie]){
     remembered_check(portal_desktop_remembered_resume($pdo,$id,$given,$cookie,null,null,$kept,$wait)==='no'

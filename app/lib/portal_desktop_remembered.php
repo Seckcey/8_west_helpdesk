@@ -394,8 +394,7 @@ function portal_desktop_remembered_resume(PDO $pdo,string $handoff,mixed $proof,
         try{
             if($pdo->inTransaction())$pdo->rollBack();
             if($installed||$bound)return 'reconnect';
-            if(!isset($id))return 'no';
-            portal_desktop_remembered_extend($pdo,$handoff,$id,$cookie);
+            if(isset($id))portal_desktop_remembered_extend($pdo,$handoff,$id,$cookie);
             $q=$pdo->prepare("SELECT 1 FROM portal_desktop_handoffs WHERE handoff_id=? AND browser_session_hash=?
                 AND state='pending' AND expires_at>UTC_TIMESTAMP()");
             $q->execute([$handoff,hash('sha256',session_id())]);

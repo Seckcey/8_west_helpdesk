@@ -6,9 +6,10 @@ import {runInNewContext} from 'node:vm';
 import {chromium} from 'playwright';
 
 const source = await readFile(new URL('../../app/public/assets/js/desktop-handoff.js', import.meta.url), 'utf8');
-async function page(reply, hasProof = true, hasCookie = true, kept, wait, expires = 1500) {
+async function page(reply, hasProof = true, hasCookie = true, kept, wait, expires = 1500, initial) {
   const proof = randomBytes(32).toString('hex');
-  const root = {dataset: {handoff: 'h', csrf: 'c', resume: hasCookie ? '1' : undefined}};
+  const root = {dataset: {handoff: 'h', csrf: 'c', resume: hasCookie ? '1' : undefined, expiresIn: initial},
+    querySelectorAll: () => [signin]};
   const status = {}, notice = {hidden: true, set textContent(value) {
     this.visibleAtUpdate = !this.hidden;
     this.text = value;
@@ -19,14 +20,16 @@ async function page(reply, hasProof = true, hasCookie = true, kept, wait, expire
   let now = 0;
   runInNewContext(source, {
     document: {getElementById: id => ({'desktop-handoff': root, 'desktop-handoff-status': status, 'desktop-handoff-notice': notice,
-      'desktop-handoff-signin': signin, 'desktop-handoff-escape': escape})[id]},
-    window: {addEventListener() {}}, Date: {now: () => now}, AbortSignal,
+      'desktop-handoff-signin': hasCookie ? signin : null, 'desktop-handoff-escape': hasCookie ? escape : null})[id]},
+    window: {addEventListener() {}}, Date: {now: () => now},
+    AbortSignal: {timeout(ms) { state.timeout = ms; return AbortSignal.timeout(ms); }},
     history: {replaceState() {}}, location: {hash: hasProof ? '#companion=' + proof : '', reload() { state.reloads++; }},
     setTimeout(fn, ms) { timers.push({fn, at: now + ms}); timers.sort((a,b) => a.at - b.at); },
     async fetch(url, options) {
       const input = JSON.parse(options.body);
       calls.push({input, now, csrf: options.headers['X-Portal-CSRF']});
-      return {ok: true, json: async () => ({ok: true, ready: !!input.resume && reply === 'done',
+      if (typeof reply === 'function') return reply(input, now);
+      return {status: 200, ok: true, json: async () => ({ok: true, ready: !!input.resume && reply === 'done',
         expires_in: expires === null ? null : Math.max(0, expires - Math.floor(now / 1000)),
         ...(input.resume ? {resume: reply, kept, wait} : {})})};
     }
@@ -44,6 +47,62 @@ async function page(reply, hasProof = true, hasCookie = true, kept, wait, expire
   return state;
 }
 
+const unavailable = () => { throw new TypeError('unavailable'); };
+const retrying = "Westy can't check your sign-in right now. Trying again.";
+const expiredMessage = 'Connection expired. Reconnect from the Westy icon in your system tray or menu bar.';
+for (const [name, failure] of [
+  ['rejected fetch', unavailable],
+  ['timeout', () => { throw new DOMException('timeout', 'TimeoutError'); }],
+  ['503', () => ({status: 503, ok: false, json: async () => ({ok: false, expires_in: 0})})],
+  ['non-200 success status', () => ({status: 202, ok: true, json: async () => ({ok: true, resume: 'no'})})]
+]) test(`${name} keeps checking and ordinary polls do not postpone the next restore`, async () => {
+  const p = await page(failure);
+  assert.ok(p.signin.hidden && p.escape.hidden && p.notice.hidden);
+  assert.equal(p.status.textContent, retrying);
+  await p.advance(15000);
+  assert.deepEqual(p.calls.filter(c => c.input.resume).map(c => c.now), [0, 15000]);
+  assert.deepEqual(p.calls.filter(c => !c.input.resume).map(c => c.now), Array.from({length: 9}, (_, i) => (i + 1) * 1500));
+  assert.ok(p.signin.hidden && p.notice.hidden);
+  assert.equal(p.status.textContent, retrying);
+  await p.advance(5000);
+  assert.equal(p.escape.hidden, false);
+});
+for (const checking of [true, false]) test(`initial handoff time bounds failed polls with checking ${checking}`, async () => {
+  for (const [initial, seconds] of [['37', 37], ['0', 0], [undefined, 300], ['', 300], ['-1', 300], ['12x', 300], ['1.5', 300], ['1501', 300]]) {
+    const p = await page(unavailable, checking, checking, undefined, undefined, undefined, initial);
+    if (seconds) {
+      await p.advance(seconds * 1000 - 1);
+      assert.equal(p.signin.hidden, checking);
+      assert.notEqual(p.status.textContent, expiredMessage);
+      await p.advance(1);
+    }
+    assert.equal(p.status.textContent, expiredMessage);
+    assert.ok(p.signin.hidden && p.escape.hidden);
+    const count = p.calls.length;
+    assert.equal(count, Math.ceil(seconds / 1.5));
+    await p.advance(900000);
+    assert.equal(p.calls.length, count);
+    assert.ok(p.signin.hidden && p.escape.hidden);
+  }
+});
+test('a pending request cannot outlast the remaining handoff time', async () => {
+  for (const checking of [true, false]) {
+    const p = await page(() => new Promise(() => {}), checking, checking, undefined, undefined, undefined, '3');
+    assert.equal(p.timeout, 3000);
+  }
+});
+test('replies without remaining time preserve checking and the last known deadline', async () => {
+  const p = await page((input, now) => ({status: 200, ok: true, json: async () => ({
+    ok: true, ready: false, ...(now === 0 ? {expires_in: 32} : {}),
+    ...(input.resume ? {resume: 'later', wait: 15} : {})
+  })}));
+  await p.advance(31999);
+  assert.ok(p.signin.hidden && !p.escape.hidden);
+  assert.equal(p.status.textContent, retrying);
+  assert.deepEqual(p.calls.filter(c => c.input.resume).map(c => c.now), [0, 15000, 30000]);
+  await p.advance(1);
+  assert.equal(p.status.textContent, expiredMessage);
+});
 test('only a cookie and fragment together start a resume, success reloads once', async () => {
   const p = await page('done');
   assert.equal(p.calls[0].input.resume, true);

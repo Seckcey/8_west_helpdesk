@@ -31,6 +31,8 @@ try{
         [$status,$body,$headers]=$http('/portal/desktop.php?pair='.$pair,$cookie);
         remembered_check($status===200&&preg_match('/data-handoff="([a-f0-9]{32})" data-csrf="([a-f0-9]{64})"/',$body,$m)
             &&preg_match('/Set-Cookie: (safeharbor_portal=(?!deleted;)[^;]+)/i',$headers,$s),'T19 GET only starts handoff');
+        remembered_check(preg_match('/data-expires-in="([0-9]+)"/',$body,$remaining)
+            &&(int)$remaining[1]>0&&(int)$remaining[1]<=300,'initial handoff time');
         return [$pair,$m[1],$m[2],$s[1],$body];
     };
     $pending=static function(string $body,array $expected):bool{
@@ -43,6 +45,10 @@ try{
             &&str_contains($page,'Waiting for sign-in.')&&str_contains($page,'Continue in your browser'),'ordinary browser sign-in');
         [$status,$body]=$http('/portal/desktop.php',$session,json_encode(['handoff'=>$handoff]),['X-Portal-CSRF: '.$token]);
         remembered_check($status===200&&$pending($body,['ok'=>true,'ready'=>false]),'pending browser handoff time');
+        $pdo->prepare('UPDATE portal_desktop_handoffs SET expires_at=UTC_TIMESTAMP()+INTERVAL 2 MINUTE WHERE handoff_id=?')->execute([$handoff]);
+        [$status,$page]=$http('/portal/desktop.php?pair='.$pair,$session);
+        remembered_check($status===200&&preg_match('/data-expires-in="([0-9]+)"/',$page,$remaining)
+            &&(int)$remaining[1]>0&&(int)$remaining[1]<=120,'reopened handoff uses its remaining time');
         $route='/portal/desktop_authorize.php?handoff='.$handoff;
         [$status,$body]=$http($route,PORTAL_SESSION_NAME.'='.$browser);
         remembered_check($status===200&&str_contains($body,'name="remember"')&&!str_contains($body,cfg('fixture_seat')),'T20 eligible checkbox without seat');
