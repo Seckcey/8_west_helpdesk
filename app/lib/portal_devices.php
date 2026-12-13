@@ -8,6 +8,7 @@ require_once __DIR__ . '/portal_frontera.php';
 const PORTAL_DEVICES_ENDPOINT = 'https://support.8westit.com/api/svc/customer_portal.php';
 const PORTAL_DEVICES_CONTEXT = 'safeharbor-customer-devices-v1';
 const PORTAL_DEVICES_WRITE_ROLES = ['client_owner', 'client_admin'];
+const PORTAL_DEVICES_TTY_WINDOW_SECONDS = ['user' => 15, 'system' => 35];
 
 final class PortalDevicesException extends RuntimeException
 {
@@ -270,6 +271,7 @@ function portal_devices_result(string $action, array $result): array
         return $result;
     }
     if ($action==='devices') {
+        static $loggedTtyWindows=[];
         if (!portal_devices_keys($result,['items','next_after']) || !is_array($result['items']) || !array_is_list($result['items'])
             || count($result['items'])>50 || ($result['next_after']!==null && (!is_int($result['next_after']) || $result['next_after']<1))) $fail();
         foreach($result['items'] as &$row) {
@@ -282,13 +284,17 @@ function portal_devices_result(string $action, array $result): array
             if(array_key_exists('computer_time',$row))$row['computer_time']=portal_computer_time_validate($row['computer_time']);
             if(array_key_exists('terminal_capabilities',$row)){
                 if(!is_array($row['terminal_capabilities'])||!portal_devices_keys($row['terminal_capabilities'],['user','system']))$fail();
-                foreach($row['terminal_capabilities'] as &$capability){
+                foreach($row['terminal_capabilities'] as $context=>&$capability){
                     if(!is_array($capability)||!portal_devices_keys($capability,['tty_supported','observed_at','expires_at'])||!is_bool($capability['tty_supported']))$fail();
                     if(!$capability['tty_supported']){if($capability['observed_at']!==null||$capability['expires_at']!==null)$fail();continue;}
                     if(!portal_devices_timestamp($capability['observed_at'])||!portal_devices_timestamp($capability['expires_at']))$fail();
                     $observed=strtotime($capability['observed_at']);$expires=strtotime($capability['expires_at']);
-                    if($expires<=$observed||$expires>$observed+15)$fail();
-                    if($expires<=time()||$observed>time())$capability=['tty_supported'=>false,'observed_at'=>null,'expires_at'=>null];
+                    $invalidWindow=$expires<=$observed||$expires>$observed+PORTAL_DEVICES_TTY_WINDOW_SECONDS[$context];
+                    if($invalidWindow&&!isset($loggedTtyWindows[$context])){
+                        $loggedTtyWindows[$context]=true;
+                        error_log('[safeharbor-portal-devices] capability_window_exceeded context='.$context);
+                    }
+                    if($invalidWindow||$expires<=time()||$observed>time())$capability=['tty_supported'=>false,'observed_at'=>null,'expires_at'=>null];
                 }
                 unset($capability);
             }
