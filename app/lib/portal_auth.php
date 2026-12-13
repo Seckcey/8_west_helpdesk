@@ -294,9 +294,13 @@ function portal_establish_identity(PDO $pdo, EightWestIdentity $identity, ?int $
             'issued_at'=>$issuedAt,'expires_at'=>$issuedAt+(int)portal_oidc_config()['session_lifetime_seconds']];
         $choices=portal_access_choices($pdo,$principal,$accessTransport);
         if(!$choices)throw new PortalAuthenticationRejectedException('No customer access has been assigned to this account.', 'no_customer_access');
-        if(count($choices)===1)return portal_access_select($pdo,$principal,$choices[0]['access']['access']['reference'],$choices[0]['access']['access']['generation'],$accessTransport);
+        if(count($choices)===1){
+            $selected=portal_access_select($pdo,$principal,$choices[0]['access']['access']['reference'],$choices[0]['access']['access']['generation'],$accessTransport);
+            unset($_SESSION['desktop_remembered'],$_SESSION['desktop_remembered_notice']);
+            return $selected;
+        }
         if(!session_regenerate_id(true))throw new PortalAuthException('The customer session could not be rotated.');
-        unset($_SESSION[PORTAL_SESSION_KEY],$_SESSION['desktop_companion_session']);
+        unset($_SESSION[PORTAL_SESSION_KEY],$_SESSION['desktop_companion_session'],$_SESSION['desktop_remembered'],$_SESSION['desktop_remembered_notice']);
         $_SESSION[PORTAL_CSRF_KEY]=bin2hex(random_bytes(32));
         $_SESSION[PORTAL_ACCESS_PENDING_KEY]=['principal'=>$principal,'destination'=>portal_safe_return_path($destination),'expires_at'=>$issuedAt+600];
         return [];
@@ -339,7 +343,7 @@ function portal_establish_identity(PDO $pdo, EightWestIdentity $identity, ?int $
         'expires_at' => $issuedAt + $lifetime,
     ];
     $_SESSION[PORTAL_CSRF_KEY] = bin2hex(random_bytes(32));
-    unset($_SESSION[PORTAL_ACCESS_PENDING_KEY]);
+    unset($_SESSION[PORTAL_ACCESS_PENDING_KEY],$_SESSION['desktop_remembered'],$_SESSION['desktop_remembered_notice']);
     return $_SESSION[PORTAL_SESSION_KEY];
 }
 
@@ -373,15 +377,23 @@ function portal_local_identity(?int $now = null): ?array
     $identity = $_SESSION[PORTAL_SESSION_KEY] ?? null;
     if (! is_array($identity)) return null;
     $now ??= time();
+    if (!portal_identity_shape_valid($identity, $now)
+        || ($identity['expires_at'] - $identity['issued_at'] > PORTAL_SESSION_MAX_SECONDS
+            && !portal_desktop_identity_covered($identity))) return null;
+    return $identity;
+}
 
+/** Shape only. The caller must also prove the permitted lifetime and current access. */
+function portal_identity_shape_valid(array $identity, int $now): bool
+{
     $stringKeys = [
         'subject', 'session_version', 'identity_tenant_slug', 'role', 'display_name',
     ];
     foreach ($stringKeys as $key) {
-        if (! is_string($identity[$key] ?? null) || $identity[$key] === '') return null;
+        if (! is_string($identity[$key] ?? null) || $identity[$key] === '') return false;
     }
     foreach (['binding_id', 'tenant_id', 'client_id', 'issued_at', 'expires_at'] as $key) {
-        if (! is_int($identity[$key] ?? null) || $identity[$key] < 1) return null;
+        if (! is_int($identity[$key] ?? null) || $identity[$key] < 1) return false;
     }
     $membership=array_key_exists('customer_access',$identity);
     if ((!$membership && !portal_role_allowed($identity['role']))
@@ -392,20 +404,18 @@ function portal_local_identity(?int $now = null): ?array
         || ! EightWest\Id\valid_session_version($identity['session_version'])
         || $identity['issued_at'] > $now + 120
         || $identity['expires_at'] <= $now
-        || $identity['expires_at'] <= $identity['issued_at']
-        || ($identity['expires_at'] - $identity['issued_at'] > PORTAL_SESSION_MAX_SECONDS
-            && ! portal_desktop_identity_covered($identity))) {
-        return null;
+        || $identity['expires_at'] <= $identity['issued_at']) {
+        return false;
     }
     try {
         if ($membership ? preg_match('/\A[a-z0-9][a-z0-9-]{0,62}\z/D',$identity['identity_tenant_slug'])!==1
             : portal_identity_tenant_slug($identity['identity_tenant_slug']) !== $identity['identity_tenant_slug']) {
-            return null;
+            return false;
         }
     } catch (PortalDataValidationException) {
-        return null;
+        return false;
     }
-    return $identity;
+    return true;
 }
 
 /**
@@ -452,6 +462,13 @@ function portal_authenticated_context(
         portal_destroy_session();
         return null;
     }
+    if (array_key_exists('desktop_remembered', $_SESSION)) {
+        require_once __DIR__.'/portal_desktop_remembered.php';
+        if (!portal_desktop_remembered_session_live($pdo)) {
+            portal_destroy_session();
+            return null;
+        }
+    }
     // Clear only after the destination accepts BOTH revocation and binding.
     // A freshly rejected session instead keeps the guard and renders a retry.
     if (isset($_COOKIE[PORTAL_LOGIN_GUARD_COOKIE])) {
@@ -481,6 +498,18 @@ function portal_stream_authenticated_context(PDO $pdo,string $originalSession): 
         if(portal_oidc_client()->isRevoked($identity['subject'],$identity['session_version']))return null;
     }catch(EightWestIdException $e){throw new PortalIdentityUnavailableException('Identity validation unavailable.',0,$e);}
     $binding=portal_identity_binding($pdo,$identity);
+    if($binding!==null&&array_key_exists('desktop_remembered',$_SESSION)){
+        require_once __DIR__.'/portal_desktop_remembered.php';
+        if(!portal_desktop_remembered_session_live($pdo)){
+            // read_and_close released the lock. Never destroy a replacement session.
+            $marker=$_SESSION['desktop_remembered'];
+            if(session_start()){
+                if(session_id()===$originalSession&&($_SESSION['desktop_remembered']??null)===$marker)portal_destroy_session();
+                else session_write_close();
+            }
+            return null;
+        }
+    }
     return $binding===null?null:['identity'=>$identity,'binding'=>$binding];
 }
 

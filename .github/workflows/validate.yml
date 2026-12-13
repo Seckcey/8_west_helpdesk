@@ -246,6 +246,7 @@ jobs:
           php app/tests/desktop_renewal_test.php
           php app/tests/response_headers_compat_test.php
           php app/tests/desktop_authorize_refusal_test.php
+          php app/tests/desktop_remembered_words_test.php
           php app/tests/portal_staff_pairing_access_test.php
           php app/tests/suite_link_health_test.php
           php app/tests/desktop_return_path_test.php
@@ -321,12 +322,14 @@ jobs:
           php app/tests/portal_mysql_test.php
           php app/tests/portal_requester_http_test.php
           php app/tests/portal_companion_signout_http_test.php
+          php app/tests/desktop_remembered_http_test.php
           php app/tests/csat_http_test.php
           php app/tests/time_entries_mysql_test.php
           php app/tests/time_corrections_mysql_test.php
           php app/tests/time_entry_adjustments_mysql_test.php
           php app/tests/coastmark_time_export_mysql_test.php
           php app/tests/desktop_renewal_mysql_test.php
+          php app/tests/desktop_remembered_mysql_test.php
           php app/tests/ticket_auto_close_mysql_test.php
           php app/tests/service_goal_policy_mysql_test.php
           php app/tests/business_reports_mysql_test.php
@@ -413,6 +416,7 @@ jobs:
           node tools/shots/westy-session.test.mjs
           node tools/shots/portal-reply-actions.test.mjs
           node tools/shots/companion-signout.test.mjs
+          node --test tools/shots/desktop-remembered.test.mjs
           node tools/shots/companion-navigation.test.mjs
           node tools/shots/westy-workflow-contract.test.mjs
           node tools/shots/westy-work-log.test.mjs

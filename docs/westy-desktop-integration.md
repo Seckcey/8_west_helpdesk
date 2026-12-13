@@ -19,6 +19,44 @@ the connection permits a one-use server-side identity handoff to that exact
 embedded browser session. Passwords, OIDC tokens, provider credentials, agent
 credentials, and browser cookies are never copied into the native executor.
 
+### Staying signed in on Windows
+
+For a direct customer account, **Keep Westy signed in on this computer for 30 days**
+starts checked when the desktop service confirms a Windows seat. Uncheck this
+if you share this Windows login. Anyone who can use that account on that computer can
+use the saved sign-in. Staff using customer access, Macs and older services
+without a seat keep the ordinary handoff.
+
+The deadline starts at browser approval. Only the Companion that proves the
+pairing receives the persistent, host-only, HttpOnly, SameSite=Strict cookie
+scoped to `/portal/` for desktop sign-in and sign-out. Its Secure setting follows the portal session.
+The saved sign-in record stores hashes of the random token and seat. The handoff
+row holds the seat value until the window takes the approval or the five-minute
+handoff expires and cleanup removes it. The service derives
+the seat from the tenant, customer, agent, installation identifier and Windows
+account. Only the service's preview and bind replies supply it. Neither the seat
+nor the token is exposed to page scripts.
+
+Each restore requires the cookie, a fresh pending handoff in the same session,
+its fragment proof and CSRF token, current identity and binding checks, and
+matching seats at both preview and bind. The session and CSRF token change on
+success. The lease lasts at most 30 minutes and never extends the original
+deadline. A temporary failure keeps browser approval available. Westy retries
+temporary failures every 15 seconds for up to four minutes. An unrecognized
+service refusal, including a service authentication error, preserves the record.
+
+The chat identifies the restored account. **Sign out of this computer** ends
+that saved sign-in and clears the cookie, including after the session expires.
+Each new Companion approval ends the saved sign-in presented by that window.
+Checking the box saves a new sign-in when available. Browser sign-out is independent.
+If the saved sign-out cannot be confirmed, the heading is **Sign-out not confirmed**
+and the message reads “We couldn’t confirm that you’re signed out of Westy on this computer. Contact support before anyone else uses this computer.”
+Windows session numbers can use separate profiles, so a new profile can
+require another approval. Up to three records for one person can share a seat.
+Saving another person's sign-in on the seat replaces the previous person's
+records. A mismatched seat ends the record and produces a warning. Reinstalling
+the agent can cause this if its identifier changes.
+
 Write the request in the portal or companion chat. After the response completes,
 Computer control can continue that same request on a connected computer. Choose
 the computer and allowed HTTPS website origins, then approve a target window in
@@ -64,6 +102,37 @@ provisioned 64-character hexadecimal `service_secret` shared with that dedicated
 Milepost service. Provision credentials through the existing protected procedure;
 never put values in source, browser JavaScript, native configuration or logs.
 This contract cannot reuse generic service authorization.
+
+Westy's saved sign-ins do not depend on any secret. `desktop_companion.service_secret` is a different secret, shared with Safeharbor. Changing it (both servers together) ends no saved sign-in: Westy windows opened in the previous 30 minutes need one Reconnect, and no warning is logged.
+
+Release the service's seat support first. Apply
+`app/db/migrations/043_portal_desktop_remembered.sql` through the established
+migration procedure. The application account needs SELECT, INSERT, UPDATE and
+DELETE on `portal_desktop_remembered`. The feature defaults on with the table
+present. Set `portal.desktop_remember_enabled` to `false` to disable saving
+and restoring sign-ins. This also signs out every session using a saved sign-in
+on its next request, including sessions just approved with the box checked.
+The switch leaves saved records intact. Turning it back on before they expire
+makes them usable again if the cookie, seat and access checks still pass.
+
+To end one person's saved sign-in, ask them to choose **Sign out of this computer**
+in the Westy window, or remove their portal access. Westy ends the record the
+next time it checks that access during restore. A new browser-approved sign-in
+in the same Westy window also ends the saved sign-in that window presents.
+
+Missing storage or a missing seat leaves ordinary
+sign-in available. Rolling the application back leaves the additive table in
+place and older code ignores the cookie.
+
+The minute cleanup ends up to 100 expired records and deletes up to 100
+records ended more than 90 days ago, even while the switch is off. Ending a
+record immediately clears its token hash and identity JSON. The remaining
+audit fields include the subject, device label, times, use count and reason.
+The `westy_remembered` journal events contain the event, reason, record
+number, client number and an optional warning level. The counter allows 12 attempts per hour starting
+with the first counted attempt. A temporary response (`later`) does not count.
+Reaching the limit leaves browser approval
+available and preserves the saved record.
 
 Run `app/cron/desktop_sessions_prune.php` every minute as the application user to
 erase expired handoff identities and private session bindings. Handoffs expire

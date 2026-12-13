@@ -23,4 +23,9 @@ if (portal_peek_signed_in()) {
     portal_render_still_signed_in();
     exit;
 }
-portal_render_signed_out(($_GET['connection'] ?? null) === 'open');
+require_once __DIR__ . '/../../lib/portal_desktop_remembered.php';
+$connectionOpen = ($_GET['connection'] ?? null) === 'open';
+$saved = $_GET['saved'] ?? null;
+portal_render_signed_out($connectionOpen,
+    $saved === 'open' || isset($_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]),
+    !$connectionOpen || $saved === 'ended');

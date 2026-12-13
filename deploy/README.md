@@ -70,6 +70,15 @@ GRANT SELECT, INSERT, DELETE ON safeharbor.portal_westy_help_events TO 'safeharb
 GRANT SELECT, INSERT, DELETE ON safeharbor.help_gap_questions TO 'safeharbor'@'localhost';
 ```
 
+For saved desktop sign-ins, run `bash deploy/deploy.sh --migrate app/db/migrations/043_portal_desktop_remembered.sql`.
+The app account needs `SELECT`, `INSERT` and `UPDATE` on `portal_desktop_remembered`.
+It also needs a table-level `DELETE` grant on `portal_desktop_remembered` for cleanup.
+Check these table grants with `SHOW GRANTS` when applying the migration.
+
+```sql
+GRANT DELETE ON safeharbor.portal_desktop_remembered TO 'safeharbor'@'localhost';
+```
+
 ## Rollback
 
 `bash deploy/deploy.sh --rollback` undoes the most recent deploy from its backup and records the

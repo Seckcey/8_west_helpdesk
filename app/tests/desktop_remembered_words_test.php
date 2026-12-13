@@ -1,0 +1,43 @@
+<?php
+declare(strict_types=1);
+if(PHP_SAPI!=='cli')exit(2);
+function portal_csrf_token():string{return bin2hex(random_bytes(32));}
+function portal_safe_return_path(mixed $value):string{return '/portal/';}
+require_once __DIR__.'/../lib/portal_render.php';
+require_once __DIR__.'/../lib/portal_desktop_remembered.php';
+function words_check(bool $ok,string $label):void{if(!$ok)throw new RuntimeException($label);}
+$_SERVER['REQUEST_URI']='/portal/desktop.php';
+$_SESSION=['desktop_companion_session'=>bin2hex(random_bytes(16))];
+$context=['identity'=>['role'=>'client_owner','display_name'=>'<test>'],'binding'=>[]];
+ob_start();
+portal_render_desktop_remember_checkbox();
+$box=ob_get_clean();
+words_check(preg_match('/<input[^>]*type="checkbox"[^>]*name="remember"[^>]*value="1"[^>]* checked/',$box)===1
+    &&str_contains($box,'Keep Westy signed in on this computer for 30 days')
+    &&str_contains($box,'aria-describedby="remember-warning"')
+    &&str_contains($box,'<p id="remember-warning">Westy will open without asking you to sign in. Anyone who can use this Windows account on this computer can then use Westy as you. Uncheck this if you share this Windows login.</p>'),'T20 checked option and warning');
+foreach([1,2] as $days){
+    $_SESSION['desktop_remembered']=['id'=>1,'expires_at'=>time()+$days*86400-10];
+    $_SESSION['desktop_remembered_notice']=true;
+    ob_start();portal_render_workspace($context);$html=ob_get_clean();
+    $line='This computer stays signed in for '.$days.' more '.($days===1?'day':'days').'.';
+    words_check(str_contains($html,'Signed in as &lt;test&gt;. '.$line)&&substr_count($html,$line)===2
+        &&substr_count($html,'Sign out of this computer')===2&&!str_contains($html,'Signed in as <test>'),'T20 notice and sidebar');
+    words_check(preg_match('/<span id="desktop-remembered-status" role="status"[^>]*><\/span>/',$html)===1,'announcement starts empty');
+    ob_start();portal_render_workspace($context);$again=ob_get_clean();
+    words_check(substr_count($again,$line)===1&&!str_contains($again,'Signed in as '),'notice appears once');
+}
+unset($_SESSION['desktop_remembered']);
+ob_start();portal_render_workspace($context);$ordinary=ob_get_clean();
+words_check(!str_contains($ordinary,'Sign out of this computer')&&str_contains($ordinary,'>Sign out</button>'),'ordinary session unchanged');
+$_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]=bin2hex(random_bytes(32));
+ob_start();portal_render_workspace($context);$ordinary=ob_get_clean();
+words_check(str_contains($ordinary,'name="saved_logout"')&&!str_contains($ordinary,$_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]),'Companion form covers the presented cookie');
+unset($_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]);
+ob_start();portal_render_signed_out(false);$out=ob_get_clean();
+words_check(str_contains($out,'This computer will ask you to sign in next time.'),'T20 signed out');
+ob_start();portal_render_signed_out(true,true);$pending=ob_get_clean();
+words_check(!str_contains($pending,'will ask you to sign in next time')&&!str_contains($pending,'You’re signed out of Westy')
+    &&str_contains($pending,'>Sign-out not confirmed</h2>')
+    &&str_contains($pending,'We couldn’t confirm that you’re signed out of Westy on this computer. Contact support before anyone else uses this computer.'),'unconfirmed saved sign-out');
+echo "PASS remembered desktop wording\n";

@@ -37,7 +37,7 @@ function portal_desktop_transport(string $body,array $headers):array
  * through; every other action keeps treating a missing pairing as the uncertain desktop_unavailable. */
 function portal_desktop_bind_refusals(string $action):array
 {return in_array($action,['bind','preview'],true)?['wrong_company','session_unavailable','pairing_already_used']:[];}
-function portal_desktop_request(array $context,string $action,array $input,?callable $transport=null):array
+function portal_desktop_request(array $context,string $action,array $input,?callable $transport=null,?bool &$bound=null):array
 {
     // Everything that fails before the transport call proves this request did not
     // run, so it is a rejected request, never an uncertain one.
@@ -59,6 +59,7 @@ function portal_desktop_request(array $context,string $action,array $input,?call
     $preimage=PORTAL_DESKTOP_CONTEXT."\nPOST\n/api/svc/desktop_sessions.php\n".$timestamp."\n".$nonce."\n".hash('sha256',$body);
     $reply=($transport??'portal_desktop_transport')($body,['Content-Type: application/json','X-Portal-Timestamp: '.$timestamp,
         'X-Portal-Nonce: '.$nonce,'X-Portal-Signature: '.hash_hmac('sha256',$preimage,$config['service_secret'])]);
+    if($action==='bind'&&($reply['status']??null)===200)$bound=true;
     if(portal_desktop_scope($context,false)!==$scope)throw new PortalDesktopException('sign_in',401);
     if((str_starts_with($action,'shell_')||str_starts_with($action,'terminal_')||str_starts_with($action,'control_')||$action==='cua')&&($reply['status']??0)>=500)throw new PortalDesktopException('connection_unknown');
     $data=json_decode($reply['body'],true,32,JSON_THROW_ON_ERROR);
@@ -76,6 +77,7 @@ function portal_desktop_request(array $context,string $action,array $input,?call
             'terminal_unavailable','terminal_offline','terminal_tty_unsupported','terminal_not_running','terminal_starting','terminal_input_pending','tool_restriction',
             'approval_changed','preferences_changed','terminal_upgrade_incomplete','desktop_upgrade_required','select_window_first','inventory_stale','review_changed'];
         $safe=array_merge($safe,portal_desktop_bind_refusals($action));
+        if(in_array($action,['preview','bind'],true))$safe[]='customer_unavailable';
         // Only the endpoint's explicit, recognized 4xx refusal proves this
         // request was rejected. Network loss, malformed data and 5xx do not.
         $rejected=is_array($data)&&($data['ok']??null)===false&&in_array($reason,$safe,true)
