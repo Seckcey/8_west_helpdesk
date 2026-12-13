@@ -165,6 +165,9 @@ return [
         // Must stay true in production. False exists only for disposable local
         // rendered fixtures whose app_env is dev and which carry no live data.
         'cookie_secure' => true,
+        // Set false to stop saving and restoring Windows Companion sign-ins.
+        // Defaults to true. Requires migration 043 and a seat from the desktop service.
+        'desktop_remember_enabled' => true,
         // Private persistent state outside the deploy tree, shared by workers.
         // oidc_v1 reuses a fresh feed for 60s, permits at most 5m stale during
         // an outage, then fails closed with no ticket data.

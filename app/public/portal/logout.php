@@ -27,6 +27,15 @@ if (($paired || ($_POST['window'] ?? null) === 'companion')
     $ended = false;
     if ($paired) {
         require_once __DIR__ . '/../../lib/portal_desktop_sessions.php';
+        $record = $_SESSION['desktop_remembered']['id'] ?? null;
+        if (is_int($record)) {
+            try {
+                portal_desktop_remembered_end(db(), $record, 'signed_out');
+            } catch (Throwable) {
+                portal_desktop_remembered_log('refused', 'sign_out_unconfirmed', $record, 0);
+            }
+        }
+        portal_desktop_remembered_cookie(null, 0);
         $ended = portal_desktop_sign_out();
     }
     portal_destroy_session();

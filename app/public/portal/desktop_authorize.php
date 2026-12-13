@@ -33,8 +33,11 @@ try{
                     $webOnly=$resolved['item']!=$context['identity']['customer_access'] || $resolved['automatic'];
                 }catch(PortalDevicesException){$webOnly=true;}
             }
+            portal_desktop_handoff_approve(db(),$context,$id,$webOnly);
+        }else{
+            $remember=($_POST['remember']??null)==='1'&&($_SESSION['desktop_remember_preview']['handoff']??null)===$id;
+            portal_desktop_handoff_approve(db(),$context,$id,false,$remember);
         }
-        portal_desktop_handoff_approve(db(),$context,$id,$webOnly);
         portal_page_start('Westy sign-in approved');
         echo '<main class="page page-narrow"><h1>Sign-in approved</h1><p>Return to your Westy window to finish connecting. That window will show when your account and computer tools are ready.</p></main>';
         portal_page_end();exit;
@@ -47,13 +50,19 @@ try{
     $shown=$staff===null ? $context : $staff['context'];
     // Name the computer, so a person sent someone else's link can tell it isn't theirs. Milepost
     // refuses another company's computer or a pairing already in use here, before anything changes.
-    $computer=portal_desktop_preview($shown,$pair);
+    $computer=portal_desktop_preview($shown,$pair,null,$seat);
+    $canRemember=portal_desktop_remembered_eligible($context['identity'],false,$seat)&&portal_desktop_remembered_enabled(db());
+    // Keep the displayed name and seat comparison server-side. Neither comes from the form.
+    if($canRemember)$_SESSION['desktop_remember_preview']=['handoff'=>$id,'seat_hash'=>hash('sha256',$seat),'name'=>$computer??''];
+    elseif(($_SESSION['desktop_remember_preview']['handoff']??null)===$id)unset($_SESSION['desktop_remember_preview']);
     portal_page_start('Connect your Westy window');
     ?>
 <main class="page page-narrow"><h1><?=$computer===null?'Connect your Westy window':'Connect Westy on '.portal_h($computer)?></h1>
 <p>Connect as <?=portal_h($context['identity']['display_name'])?> for <?=portal_h($shown['binding']['client_name']??'your business')?><?=$computer===null?'':' on the computer named <strong>'.portal_h($computer).'</strong>'?>.</p>
 <p>Connect only if you just chose Continue in your browser in your own Westy window on <?=$computer===null?'your computer':'that computer'?>. If you didn't, or this isn't the computer in front of you, close this page: someone may have sent you their link. This opens your private chat in that window. Westy follows your saved computer tool permissions for the work you request.</p>
-<form method="post"><input type="hidden" name="csrf" value="<?=portal_h(portal_csrf_token())?>"><button class="btn-primary" type="submit">Connect Westy</button></form></main>
+<form method="post"><input type="hidden" name="csrf" value="<?=portal_h(portal_csrf_token())?>">
+<?php if($canRemember)portal_render_desktop_remember_checkbox(); ?>
+<button class="btn-primary" type="submit">Connect Westy</button></form></main>
 <?php portal_page_end();
 }catch(Throwable $error){
     // Say why in plain words. The server log keeps only the reason code, the exception class and

@@ -1,0 +1,182 @@
+<?php
+declare(strict_types=1);
+require __DIR__.'/desktop_remembered_fixture.php';
+session_save_path($runtime.'/sessions');
+function remembered_pair():array{
+    global $pdo;
+    portal_destroy_session();portal_session_start();
+    $pair=bin2hex(random_bytes(16));
+    return [portal_desktop_handoff_create($pdo,$pair),remembered_proof($pair),$pair];
+}
+function remembered_approve(bool $remember=true,bool $webOnly=false,bool $proof=true):void{
+    global $pdo,$context;
+    [$handoff,$given]=remembered_pair();
+    portal_desktop_handoff_approve($pdo,$context,$handoff,$webOnly,$remember);
+    remembered_check(portal_desktop_handoff_take($pdo,$handoff,null,null,$proof?$given:null),'ordinary approval and take');
+}
+function remembered_new(?array $person=null):array{
+    global $pdo,$identity;
+    $authority=$person??$identity;
+    $authority['expires_at']=time()+PORTAL_DESKTOP_AUTHORITY_SECONDS;
+    $pdo->beginTransaction();
+    $saved=portal_desktop_remembered_create($pdo,$authority,cfg('fixture_seat'),bin2hex(random_bytes(16)),'');
+    $pdo->commit();
+    return $saved;
+}
+function remembered_row(array $saved):array{
+    global $pdo;
+    $q=$pdo->prepare('SELECT * FROM portal_desktop_remembered WHERE id=?');
+    $q->execute([$saved['id']]);return $q->fetch()?:[];
+}
+function remembered_ended(array $saved,string $reason):bool{
+    $row=remembered_row($saved);
+    return $row['state']==='ended'&&$row['end_reason']===$reason&&$row['token_hash']===null
+        &&$row['authority_json']===null&&$row['ended_at']!==null;
+}
+function remembered_try(array $saved,?callable $check=null,?callable $transport=null):string{
+    global $pdo;
+    [$handoff,$proof]=remembered_pair();
+    return portal_desktop_remembered_resume($pdo,$handoff,$proof,$saved['token'],$check,$transport);
+}
+$pdo->exec('DROP TABLE portal_desktop_remembered');
+remembered_check(!portal_desktop_remembered_enabled($pdo),'T17 no table');
+remembered_approve();
+remembered_check(!isset($_SESSION['desktop_remembered']),'T17 ordinary take without table');
+$pdo->exec(file_get_contents(__DIR__.'/../db/migrations/043_portal_desktop_remembered.sql'));
+$pdo=$connect();$pdo->exec('USE '.$schema);
+$config['portal']['desktop_remember_enabled']=false;
+remembered_check(!portal_desktop_remembered_enabled($pdo),'T17 disabled');
+remembered_approve();
+remembered_check(!isset($_SESSION['desktop_remembered']),'T17 ordinary take while disabled');
+unset($config['portal']['desktop_remember_enabled']);
+$seat=$config['fixture_seat'];
+remembered_check(portal_desktop_remembered_enabled($pdo)&&portal_desktop_remembered_eligible($identity,false,$seat),'default on');
+remembered_check(!portal_desktop_remembered_eligible($identity+['customer_access'=>null],false,$seat)
+    &&!portal_desktop_remembered_eligible($identity+['customer_access'=>[]],false,$seat)
+    &&!portal_desktop_remembered_eligible($identity,false,'bad'),'T2 delegated or invalid seat excluded');
+remembered_approve(true,false,false);
+remembered_approve(true,true);
+remembered_approve(false);
+$config['fixture_seat']=null;remembered_approve();$config['fixture_seat']=$seat;
+remembered_check((int)$pdo->query('SELECT COUNT(*) FROM portal_desktop_remembered')->fetchColumn()===0,'T2 proof, web, consent and seat');
+$before=time();remembered_approve();
+$marker=$_SESSION['desktop_remembered'];$row=remembered_row($marker);
+remembered_check($marker['expires_at']>=$before+2592000&&$marker['expires_at']<=time()+2592000
+    &&$row['expires_at']===gmdate('Y-m-d H:i:s',$marker['expires_at'])&&$row['seat_hash']===hash('sha256',$seat)
+    &&(int)$pdo->query('SELECT COUNT(*) FROM portal_desktop_remembered')->fetchColumn()===1,'T1 approved deadline and hashed seat');
+
+$saved=remembered_new();$original=remembered_row($saved);
+[$id,$proof]=remembered_pair();
+foreach([null,bin2hex(random_bytes(32))] as $bad)
+    remembered_check(portal_desktop_remembered_resume($pdo,$id,$bad,$saved['token'])==='no'&&remembered_row($saved)===$original,'T6 invalid proof');
+remembered_pair();
+remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'])==='no'&&remembered_row($saved)===$original,'T7 other session');
+[$id,$proof,$pair]=remembered_pair();$prior=session_id();$csrf=portal_csrf_token();
+remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'])==='done'&&session_id()!==$prior
+    &&portal_csrf_token()!==$csrf&&portal_desktop_handoff_completed($pdo,$id,$csrf)
+    &&portal_desktop_renewal_proof(portal_local_identity())['identity']['expires_at']===$saved['expires_at']
+    &&$_SESSION['desktop_remembered']['id']===$saved['id']&&portal_local_identity()['expires_at']<=time()+1800,'T3 rotated session, receipt, original authority');
+$row=remembered_row($saved);
+remembered_check($row['expires_at']===$original['expires_at']&&(int)$row['use_count']===1&&$row['last_pairing_id']===$pair
+    &&$row['token_hash']===hash('sha256',$saved['token'])&&$row['last_used_at']!==null,'T3 durable usage without rotation');
+for($day=1;$day<=25;$day++){
+    // Advance the database clock two uses per day. Give each new pending handoff its five minutes.
+    $pdo->exec('SET timestamp='.(time()+$day*86400));
+    for($i=0;$i<2;$i++){
+        [$id,$proof]=remembered_pair();
+        $pdo->prepare('UPDATE portal_desktop_handoffs SET expires_at=UTC_TIMESTAMP()+INTERVAL 5 MINUTE WHERE handoff_id=?')->execute([$id]);
+        remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'])==='done'
+            &&remembered_row($saved)['expires_at']===$original['expires_at'],'T4 deadline unchanged');
+    }
+}
+$pdo->exec('SET timestamp='.($saved['expires_at']+1));
+[$id,$proof]=remembered_pair();
+$pdo->prepare('UPDATE portal_desktop_handoffs SET expires_at=UTC_TIMESTAMP()+INTERVAL 5 MINUTE WHERE handoff_id=?')->execute([$id]);
+remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'])==='no'&&remembered_ended($saved,'expired'),'T4 one second past deadline');
+$pdo->exec('SET timestamp=0');
+$saved=remembered_new();$config['fixture_seat']=bin2hex(random_bytes(32));
+remembered_check(remembered_try($saved)==='no'&&remembered_ended($saved,'seat_mismatch'),'T5 wrong seat ends record');
+$config['fixture_seat']=$seat;
+remembered_check(remembered_try($saved)==='no','T5 right seat cannot revive ended record');
+$saved=remembered_new();
+$changedBind=static function(string $body,array $headers):array{
+    $reply=portal_desktop_transport($body,$headers);
+    if(json_decode($body,true)['action']==='bind'){
+        $data=json_decode($reply['body'],true);
+        $data['result']['seat']=bin2hex(random_bytes(32));$reply['body']=json_encode($data);
+    }
+    return $reply;
+};
+remembered_check(remembered_try($saved,null,$changedBind)==='no'&&remembered_ended($saved,'seat_mismatch')
+    &&portal_local_identity()===null,'T5 bind checks the seat again');
+$saved=remembered_new();
+$config['fixture_seat']=null;
+remembered_check(remembered_try($saved)==='no'&&remembered_row($saved)['state']==='active','missing seat keeps saved record');
+$config['fixture_seat']=$seat;
+[$id,$proof]=remembered_pair();
+$_SESSION['desktop_remember_preview']=['handoff'=>$id,'seat_hash'=>hash('sha256',bin2hex(random_bytes(32))),'name'=>''];
+portal_desktop_handoff_approve($pdo,$context,$id,false,true);
+remembered_check(portal_desktop_handoff_take($pdo,$id,null,null,$proof)&&!isset($_SESSION['desktop_remembered']),'changed approval seat leaves ordinary take');
+foreach(['customer_access'=>null,'tenant_id'=>999,'expires_at'=>time()+60,'session_version'=>'2.1'] as $key=>$value){
+    $saved=remembered_new();
+    $invalid=json_decode(remembered_row($saved)['authority_json'],true);
+    $invalid[$key]=$value;
+    $pdo->prepare('UPDATE portal_desktop_remembered SET authority_json=? WHERE id=?')->execute([json_encode($invalid),$saved['id']]);
+    remembered_check(remembered_try($saved)==='no'&&remembered_ended($saved,'invalid'),'inconsistent authority '.$key);
+}
+$subject=$identity['subject'];
+foreach([[[$subject=>'2.1'],[]],[[],[]],[[$subject=>'1.1'],[$subject=>'account_disabled']]] as [$authorized,$revoked]){
+    $saved=remembered_new();remembered_feed($authorized,$revoked);
+    remembered_check(remembered_try($saved)==='no'&&remembered_ended($saved,'id_changed'),'T8/T9 version, missing or revoked');
+}
+remembered_feed([$subject=>'1.1']);
+$saved=remembered_new();[$id,$proof]=remembered_pair();
+$offline=static function(){throw new RuntimeException('unavailable');};
+remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'],$offline)==='later'
+    &&remembered_row($saved)['state']==='active'&&portal_local_identity()===null,'T10 unavailable feed');
+remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'])==='done','T10 same handoff recovers');
+$uncertain=static fn()=>null;
+remembered_check(remembered_try($saved,$uncertain)==='later'&&portal_local_identity()===null,'indeterminate feed cannot grant access');
+$checks=0;
+$changed=static function()use(&$checks):bool{return ++$checks>1;};
+remembered_check(remembered_try($saved,$changed)==='reconnect'&&portal_local_identity()===null
+    &&str_ends_with(file_get_contents($runtime.'/actions'),"bind\nsign_out\n"),'final context refusal releases the new pairing');
+$pdo->prepare("UPDATE customer_portal_bindings SET status='disabled' WHERE id=?")->execute([$identity['binding_id']]);
+remembered_check(remembered_try($saved)==='no'&&remembered_ended($saved,'access_ended'),'T11 binding ended');
+$pdo->prepare("UPDATE customer_portal_bindings SET status='active' WHERE id=?")->execute([$identity['binding_id']]);
+$refuse=static fn(int $status,string $reason)=>static fn()=>['status'=>$status,'body'=>json_encode(['ok'=>false,'reason'=>$reason])];
+foreach(['device_unavailable','device_reassigned','wrong_company','actor_unavailable','customer_unavailable','read_only'] as $reason){
+    $saved=remembered_new();
+    remembered_check(remembered_try($saved,null,$refuse(403,$reason))==='no'&&remembered_ended($saved,$reason),'T12 '.$reason);
+}
+foreach(['session_unavailable','session_expired','pairing_already_used'] as $reason){
+    $saved=remembered_new();
+    remembered_check(remembered_try($saved,null,$refuse(409,$reason))==='no'&&remembered_row($saved)['state']==='active','pair refusal '.$reason);
+}
+foreach([[503,'device_unavailable'],[401,'service_authentication'],[429,'rate_limit'],[403,'unknown']] as [$status,$reason]){
+    $saved=remembered_new();[$id,$proof]=remembered_pair();
+    remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'],null,$refuse($status,$reason))==='later'
+        &&remembered_row($saved)['state']==='active'&&portal_local_identity()===null,'T12/T21 uncertain refusal');
+    remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'])==='done','T12/T21 retry succeeds');
+}
+$other=remembered_new(array_replace($identity,['subject'=>'t2u3']));
+remembered_check(remembered_ended($saved,'replaced')&&portal_authenticated_context($pdo)===null,'T13 replacement invalidates running session');
+$first=remembered_new();$second=remembered_new();$third=remembered_new();$fourth=remembered_new();
+remembered_check(remembered_ended($first,'replaced')&&remembered_row($second)['state']==='active'
+    &&remembered_row($third)['state']==='active'&&remembered_row($fourth)['state']==='active','T14 oldest displaced');
+for($i=0;$i<12;$i++)remembered_check(remembered_try($fourth)==='done','T16 within limit');
+remembered_check(remembered_try($fourth)==='no'&&remembered_row($fourth)['state']==='active'&&portal_local_identity()===null,'T16 thirteenth denied');
+$config['portal']['desktop_remember_enabled']=false;
+remembered_check(remembered_try($second)==='no','T17 switch prevents restore');
+unset($config['portal']['desktop_remember_enabled']);
+$pdo->prepare('UPDATE portal_desktop_remembered SET expires_at=UTC_TIMESTAMP()-INTERVAL 1 SECOND WHERE id=?')->execute([$second['id']]);
+$pdo->prepare('UPDATE portal_desktop_remembered SET ended_at=UTC_TIMESTAMP()-INTERVAL 91 DAY WHERE id=?')->execute([$first['id']]);
+portal_desktop_prune($pdo);
+remembered_check(remembered_row($first)===[]&&remembered_ended($second,'expired')&&remembered_ended($other,'replaced')
+    &&remembered_row($third)['state']==='active','T18 expire and retain only recent audit');
+remembered_check(remembered_try($third)==='done','stream starts with live record');
+$stream=session_id();
+portal_desktop_remembered_end($pdo,$third['id'],'signed_out');
+remembered_check(portal_stream_authenticated_context($pdo,$stream)===null&&portal_local_identity()===null,'stream drops ended record');
+portal_destroy_session();
+echo "PASS remembered desktop MySQL\n";

@@ -13,33 +13,44 @@ try{
         $input=json_decode($body,true,8,JSON_THROW_ON_ERROR);
         // The Windows Companion also sends the proof from its portal URL fragment; only then does the
         // handoff carry the 30-day Companion sign-in (portal_desktop_handoff_grant).
-        if(!is_array($input)||(!portal_devices_keys($input,['handoff'])&&!portal_devices_keys($input,['handoff','companion_proof'])))
+        $resume=is_array($input)&&portal_devices_keys($input,['handoff','companion_proof','resume'])&&$input['resume']===true;
+        if(!is_array($input)||!portal_desktop_id($input['handoff']??null)
+            ||(!$resume&&!portal_devices_keys($input,['handoff'])&&!portal_devices_keys($input,['handoff','companion_proof'])))
             throw new PortalDesktopException('invalid_request',400);
         // A lost consume response can leave this same browser with its new
         // cookie but the old page/CSRF. Only its exact completed receipt may
         // acknowledge readiness; it cannot mint or repeat any authority.
         $csrf=$_SERVER['HTTP_X_PORTAL_CSRF']??null;
+        header('Cache-Control: no-store, private');
+        if($resume){
+            if(!portal_csrf_valid($csrf))json_out(['ok'=>false,'reason'=>'sign_in'],403);
+            $result=portal_desktop_remembered_resume(db(),$input['handoff'],$input['companion_proof'],$_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]??null);
+            json_out(['ok'=>true,'ready'=>$result==='done','resume'=>$result]);
+        }
         $completed=is_string($csrf)&&portal_desktop_handoff_completed(db(),$input['handoff'],$csrf);
         if(!$completed&&!portal_csrf_valid($csrf))throw new PortalDesktopException('sign_in',403);
         $ready=$completed||portal_desktop_handoff_take(db(),$input['handoff'],null,null,$input['companion_proof']??null);
-        header('Cache-Control: no-store, private');json_out(['ok'=>true,'ready'=>$ready]);exit;
+        json_out(['ok'=>true,'ready'=>$ready]);exit;
     }
     if(($_SERVER['REQUEST_METHOD']??'GET')!=='GET')throw new PortalDesktopException('method',405);
     $pair=$_GET['pair']??null;
     if(!portal_desktop_id($pair))throw new PortalDesktopException('invalid_request',400);
-    $context=portal_local_identity()===null?null:portal_authenticated_context(db());
+    $context=isset($_SESSION[PORTAL_SESSION_KEY])?portal_authenticated_context(db()):null;
     if($context!==null){
         portal_desktop_attach(db(),$context,$pair);
         portal_render_workspace($context);exit;
     }
     $handoff=portal_desktop_handoff_create(db(),$pair);
+    $resume=portal_desktop_remembered_hex($_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]??null)&&portal_desktop_remembered_enabled(db());
     portal_page_start('Connect Westy');
     ?>
-<main class="page page-narrow" id="desktop-handoff" data-handoff="<?=portal_h($handoff)?>" data-csrf="<?=portal_h(portal_csrf_token())?>">
-<h1>Connect Westy</h1><p>Sign in with 8 West ID in your browser to connect this Westy window. Your saved computer tool permissions apply to the work you request.</p>
-<a class="btn-primary" target="_blank" rel="noopener noreferrer" href="/portal/desktop_authorize.php?handoff=<?=portal_h($handoff)?>">Continue in your browser</a>
+<main class="page page-narrow" id="desktop-handoff" data-handoff="<?=portal_h($handoff)?>" data-csrf="<?=portal_h(portal_csrf_token())?>"<?=$resume?' data-resume="1"':''?>>
+<h1>Connect Westy</h1>
+<p id="desktop-handoff-notice" role="status" hidden></p>
+<p>Sign in with 8 West ID in your browser to connect this Westy window. Your saved computer tool permissions apply to the work you request.</p>
 <p id="desktop-handoff-status" role="status">Waiting for sign-in.</p>
-</main><script src="/assets/js/desktop-handoff.js" defer></script>
+<a class="btn-primary" target="_blank" rel="noopener noreferrer" href="/portal/desktop_authorize.php?handoff=<?=portal_h($handoff)?>">Continue in your browser</a>
+</main><script src="/assets/js/desktop-handoff.js?v=<?=portal_asset_version(__DIR__.'/../assets/js/desktop-handoff.js')?>" defer></script>
 <?php portal_page_end();
 }catch(Throwable $error){
     if(($_SERVER['REQUEST_METHOD']??'GET')==='POST')json_out(['ok'=>false,'reason'=>'connection_unavailable'],503);

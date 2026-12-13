@@ -160,6 +160,14 @@ function portal_render_error(int $status, string $title, string $message): void
     portal_page_end();
 }
 
+function portal_render_desktop_remember_checkbox(): void
+{
+    ?>
+    <label><input type="checkbox" name="remember" value="1" checked aria-describedby="remember-warning"> Keep Westy signed in on this computer for 30 days</label>
+    <p id="remember-warning">Westy will open without asking you to sign in. Anyone who can use this Windows account on this computer can then use Westy as you. Untick this if you share this Windows login.</p>
+    <?php
+}
+
 /** Where a Companion window lands after Sign out: its shell stays on this origin, so this page does too. */
 function portal_render_signed_out(bool $connectionOpen): void
 {
@@ -179,6 +187,7 @@ function portal_render_signed_out(bool $connectionOpen): void
     <?php else: ?>
       <p class="page-sub" role="status">Your private chat is closed and this computer is no longer connected to your account. To connect again, open Westy from its icon (the system tray on Windows, the menu bar on a Mac).</p>
     <?php endif; ?>
+      <p class="page-sub">This computer will ask you to sign in next time.</p>
       <p class="page-sub">Your web browser keeps its own sign-in. On a shared computer, sign out there too.</p>
       <a class="btn-ghost" target="_blank" rel="noopener noreferrer" href="/portal/">Open the customer portal in your browser</a>
     </div>
