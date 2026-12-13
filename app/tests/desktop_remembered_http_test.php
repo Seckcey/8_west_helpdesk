@@ -74,11 +74,28 @@ try{
         &&!str_contains($headers,'safeharbor_westy_pc='),'T16 hourly limit keeps saved sign-in');
     $pdo->exec('UPDATE portal_desktop_remembered SET attempt_window_at=UTC_TIMESTAMP()-INTERVAL 1 HOUR');
     [$status,$body,$headers]=$http('/portal/desktop.php',$cookies,$input,['X-Portal-CSRF: '.$token,'Sec-Fetch-Site: same-origin']);
-    remembered_check($status===200&&json_decode($body,true)['resume']==='done'&&preg_match('/Set-Cookie: (safeharbor_portal=[^;]+)/i',$headers,$s)
-        &&!str_contains($headers,'safeharbor_westy_pc='),'T3 no token rotation');
-    [$status,$body]=$http('/portal/desktop.php?pair='.$pair,$s[1].'; '.$cookie);
+    $restored=static function(int $status,string $body,string $headers,string $deadline)use($cookie):string{
+        remembered_check($status===200&&json_decode($body,true)['resume']==='done'&&preg_match('/Set-Cookie: (safeharbor_portal=[^;]+)/i',$headers,$s)
+            &&substr_count($headers,'safeharbor_westy_pc=')===1
+            &&preg_match('/Set-Cookie: (safeharbor_westy_pc=[^;]+);[^\r\n]*?expires=([^;]+)/i',$headers,$m)
+            &&$m[1]===$cookie&&strtotime($m[2])===strtotime($deadline.' UTC'),'T3 same token and saved deadline');
+        return $s[1];
+    };
+    $restored($status,$body,$headers,$row['expires_at']);
+    $authority=json_decode($row['authority_json'],true,16,JSON_THROW_ON_ERROR);
+    $authority['issued_at']-=2*86400;
+    $authority['expires_at']-=2*86400;
+    $pdo->prepare('UPDATE portal_desktop_remembered SET created_at=created_at-INTERVAL 2 DAY,expires_at=?,authority_json=? WHERE id=?')
+        ->execute([gmdate('Y-m-d H:i:s',$authority['expires_at']),json_encode($authority,JSON_THROW_ON_ERROR),$row['id']]);
+    [$pair,$handoff,$token,$session]=$start($cookie);
+    $input=json_encode(['handoff'=>$handoff,'companion_proof'=>remembered_proof($pair),'resume'=>true]);
+    [$status,$body,$headers]=$http('/portal/desktop.php',$session.'; '.$cookie,$input,['X-Portal-CSRF: '.$token]);
+    $deadline=$pdo->query('SELECT expires_at FROM portal_desktop_remembered')->fetchColumn();
+    remembered_check(strtotime($deadline.' UTC')>$authority['expires_at'],'later saved deadline');
+    $session=$restored($status,$body,$headers,$deadline);
+    [$status,$body]=$http('/portal/desktop.php?pair='.$pair,$session.'; '.$cookie);
     remembered_check($status===200&&str_contains($body,'Signed in as ')&&preg_match('/name="csrf" value="([a-f0-9]{64})"/',$body,$field),'T20 resume notice');
-    [$status,,$headers]=$http('/portal/logout.php',$s[1].'; '.$cookie,http_build_query(['csrf'=>$field[1],'window'=>'companion']));
+    [$status,,$headers]=$http('/portal/logout.php',$session.'; '.$cookie,http_build_query(['csrf'=>$field[1],'window'=>'companion']));
     $ended=$pdo->query('SELECT * FROM portal_desktop_remembered')->fetch();
     remembered_check($status===302&&str_contains($headers,'safeharbor_westy_pc=deleted')&&str_contains($headers,'path=/portal/;')
         &&$ended['end_reason']==='signed_out'&&$ended['authority_json']===null&&$ended['token_hash']===null

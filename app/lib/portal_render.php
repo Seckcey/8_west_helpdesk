@@ -162,10 +162,12 @@ function portal_render_error(int $status, string $title, string $message): void
 
 function portal_render_desktop_remember_checkbox(): void
 {
+    require_once __DIR__.'/portal_desktop_remembered.php';
+    $renew = portal_desktop_remembered_renews();
     ?>
     <div class="card portal-remember-option">
-      <label><input type="checkbox" name="remember" value="1" checked aria-describedby="remember-warning"> Keep Westy signed in on this computer for 30 days</label>
-      <p id="remember-warning">Westy will open without asking you to sign in. Anyone who can use this Windows account on this computer can then use Westy as you. Uncheck this if you share this Windows login.</p>
+      <label><input type="checkbox" name="remember" value="1" checked aria-describedby="remember-warning"> Keep Westy signed in on this computer<?= $renew ? '' : ' for 30 days' ?></label>
+      <p id="remember-warning">Westy will open without asking you to sign in. <?php if ($renew): ?>Each time Westy starts or reconnects on this computer, it stays signed in for another 30 days. After 180 days it asks you to sign in again. <?php endif; ?>Anyone who can use this Windows account on this computer can then use Westy as you. Uncheck this if you share this Windows login.</p>
     </div>
     <?php
 }

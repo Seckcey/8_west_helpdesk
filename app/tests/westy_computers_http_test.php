@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 require __DIR__.'/desktop_remembered_fixture.php';
+require_once $runtime.'/lib/portal_render.php';
 remembered_copy(__DIR__.'/../public/assets',$runtime.'/public/assets');
 $path='/portal/westy-computers.php';
 copy(__DIR__.'/../public'.$path,$runtime.'/public'.$path);
@@ -14,6 +15,10 @@ $pdo->commit();
 $scope=[$identity['tenant_id'],$identity['client_id'],$identity['binding_id'],$identity['subject']];
 $where='id=? AND tenant_id=? AND client_id=? AND binding_id=? AND subject=?';
 $pdo->prepare("UPDATE portal_desktop_remembered SET last_used_at=UTC_TIMESTAMP() WHERE $where")->execute([$saved['id'],...$scope]);
+$pdo->prepare("UPDATE portal_desktop_remembered SET created_at=expires_at-INTERVAL 180 DAY WHERE $where")->execute([$blank['id'],...$scope]);
+$q=$pdo->prepare("SELECT created_at+INTERVAL 180 DAY FROM portal_desktop_remembered WHERE $where");
+$q->execute([$saved['id'],...$scope]);
+$limit=portal_format_utc($q->fetchColumn());
 $state=static function(array $record)use($pdo,$scope,$where):array{
     $q=$pdo->prepare("SELECT state,end_reason FROM portal_desktop_remembered WHERE $where");
     $q->execute([$record['id'],...$scope]);
@@ -30,8 +35,9 @@ $session=static function(array $extra=[])use($runtime,$identity):array{
 [$browser,$csrf]=$session();
 [$window]=$session(['desktop_companion_session'=>$pair,'desktop_remembered'=>['id'=>$saved['id'],'expires_at'=>$saved['expires_at']]]);
 $window.='; '.PORTAL_DESKTOP_REMEMBERED_COOKIE.'='.$saved['token'];
-$configure=static function(bool $enabled,int $status)use($config,$runtime):void{
+$configure=static function(bool $enabled,int $status,bool $renew=true)use($config,$runtime):void{
     $config['portal']['desktop_remember_enabled']=$enabled;
+    $config['portal']['desktop_remember_renew_enabled']=$renew;
     $config['fixture_sign_out_status']=$status;
     file_put_contents($runtime.'/config/config.php','<?php return '.var_export($config,true).';');
 };
@@ -77,6 +83,9 @@ try{
     $forms=[];
     foreach($page->query('//main//article') as $article){
         $label=$page->evaluate('string(.//strong)',$article);
+        $line=$label===$name?'Each time Westy starts there, this moves later, up to '.$limit.'.':'Westy will ask for a sign-in then.';
+        remembered_check($page->evaluate('string(.//div[starts-with(.,"Stays signed in until ")]/following-sibling::div[1])',$article)===$line,
+            'L9 deadline and limit');
         $button=$page->query('.//button',$article)->item(0);
         remembered_check($button->textContent==='Sign out'&&$button->getAttribute('aria-label')==='Sign out of Westy on '.$label,
             'L9 accessible sign-out');
@@ -87,6 +96,12 @@ try{
     }
     $fallback='A Windows computer';
     remembered_check(count($forms)===2&&isset($forms[$name],$forms[$fallback]),'L9 displayed names');
+    $configure(true,200,false);
+    [$status,$fixed]=$http($browser);
+    $text=$fixed->evaluate('string(//main)');
+    remembered_check($status===200&&substr_count($text,'Stays signed in until ')===2
+        &&!str_contains($text,'Each time Westy starts there')&&!str_contains($text,'Westy will ask for a sign-in then.'),'L9 fixed deadlines');
+    $configure(true,200);
     [$status,$local]=$http($window);
     remembered_check($status===200&&$local->query('//main//article[contains(.,"This computer")]//button[@form="portal-account-logout"]')->length===1
         &&$local->evaluate('string(//main//button[@form="portal-account-logout"]/@aria-label)')==='Sign out of Westy on '.$name
