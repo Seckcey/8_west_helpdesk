@@ -15,16 +15,24 @@ cr_check(!desktop_cleanup_record_valid($r,'milepost',1092,$boot),'stale refuses'
 $log=tempnam(sys_get_temp_dir(),'cleanup-');
 $priorLog=ini_set('error_log',$log);
 try{
+    $times=[];$before=time();$start=hrtime(true);
+    $fail=static function(int $now)use(&$times):bool{$times[]=$now;return false;};
+    cr_check(!desktop_cleanup_settled($fail,timer:static fn()=>0)&&count($times)===2
+        &&$times[0]>=$before&&$times[1]<=time()&&$times[1]>=$times[0]&&hrtime(true)-$start>=80000000,
+        'default clock supplies Unix seconds and default pause waits 80 ms');
     foreach([
-        'ready'=>[[true],true,['clock',1091]],
-        'recovered'=>[[false,true],true,['clock',1091,'pause',80000,'clock',1092]],
-        'failed'=>[[false,false],false,['clock',1091,'pause',80000,'clock',1092]],
-    ] as $name=>[$results,$expected,$sequence]){
+        'ready'=>[0,[true],true,['clock',1091]],
+        'recovered'=>[249999999,[false,true],true,['clock',1091,'pause',80000,'clock',1092]],
+        'failed'=>[250000000,[false,false],false,['clock',1091,'pause',80000,'clock',1092]],
+        'slow'=>[250000001,[false,true],false,['clock',1091]],
+    ] as $name=>[$elapsed,$results,$expected,$sequence]){
         $calls=[];$now=1091;
+        $ticks=[1000000000,1000000000+$elapsed];
+        $timer=static function()use(&$ticks):int{return array_shift($ticks);};
         $clock=static function()use(&$calls,&$now):int{$calls[]='clock';return $now++;};
         $read=static function(int $time)use(&$calls,&$results):bool{$calls[]=$time;return array_shift($results);};
         $pause=static function(int $delay)use(&$calls):void{$calls[]='pause';$calls[]=$delay;};
-        cr_check(desktop_cleanup_settled($read,$pause,$clock)===$expected&&$calls===$sequence,'timed reads for '.$name);
+        cr_check(desktop_cleanup_settled($read,$pause,$clock,$timer)===$expected&&$calls===$sequence,'timed reads for '.$name);
         $lines=file($log,FILE_IGNORE_NEW_LINES);
         cr_check($name==='recovered'?count($lines)===1&&str_ends_with($lines[0],'[safeharbor] desktop cleanup readiness settled on retry'):$lines===[],
             'only recovery emits one content-free line for '.$name);
@@ -150,7 +158,7 @@ if(PHP_OS_FAMILY==='Linux'&&function_exists('posix_geteuid')){
         $ready=static fn()=>desktop_cleanup_receipts_ready($dir,1002,$boot,$legacy['apps'],33,33);
         cr_check($ready(),'both actual files accepted');
         $stale=static fn(int $now)=>desktop_cleanup_receipts_ready($dir,$now,$boot,$legacy['apps'],33,33);
-        cr_check(!desktop_cleanup_settled($stale,static fn()=>null,static fn()=>1092),'stale receipts still refuse after retry');
+        cr_check(!desktop_cleanup_settled($stale,static fn()=>null,static fn()=>1092,static fn()=>0),'stale receipts still refuse after retry');
         // Deterministic bookkeeping rotation around the unchanged current status.
         $jobDir=$dir.'/safeharbor';clearstatcache(true,$jobDir);$jobBefore=lstat($jobDir);
         $jobAcl=desktop_cleanup_acl($jobDir);$leafBefore=hash_file('sha256',$jobDir.'/status.json');
@@ -172,14 +180,14 @@ if(PHP_OS_FAMILY==='Linux'&&function_exists('posix_geteuid')){
         chmod($file,0644);cr_check(!$ready(),'public receipt refuses');chmod($file,0600);
         file_put_contents($file,'{bad');cr_check(!$ready(),'malformed refuses');
         file_put_contents($file,json_encode(array_replace($r,['job'=>'safeharbor','exit_code'=>1])));cr_check(!$ready(),'peer failure blocks both');
-        cr_check(!desktop_cleanup_settled($ready,static fn()=>null),'unhealthy peer still refuses after retry');
+        cr_check(!desktop_cleanup_settled($ready,static fn()=>null,timer:static fn()=>0),'unhealthy peer still refuses after retry');
         file_put_contents($file,json_encode(array_replace($r,['job'=>'safeharbor'])));cr_check($ready(),'real peer success restores');
         rename($file,$dir.'/saved');symlink($dir.'/saved',$file);cr_check(!$ready(),'symlink refuses');unlink($file);
         link($dir.'/saved',$file);cr_check(!$ready(),'hardlink refuses');unlink($file);rename($dir.'/saved',$file);
         chmod($dir.'/safeharbor',0755);cr_check(!$ready(),'unsafe directory refuses');chmod($dir.'/safeharbor',0700);
         file_put_contents($file,'{"schema":1,'.substr(json_encode(array_replace($r,['job'=>'safeharbor'])),1));cr_check(!$ready(),'duplicate field refuses');
         unlink($file);cr_check(!$ready(),'missing peer refuses');
-        cr_check(!desktop_cleanup_settled($ready,static fn()=>null),'missing peer still refuses after retry');
+        cr_check(!desktop_cleanup_settled($ready,static fn()=>null,timer:static fn()=>0),'missing peer still refuses after retry');
     }finally{
         if(is_dir($dir.'/saved-job')){if(is_dir($dir.'/safeharbor'))rmdir($dir.'/safeharbor');rename($dir.'/saved-job',$dir.'/safeharbor');}
         foreach(['previous.next','previous.json'] as $leaf)if(is_file($dir.'/safeharbor/'.$leaf))unlink($dir.'/safeharbor/'.$leaf);

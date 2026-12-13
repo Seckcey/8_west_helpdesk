@@ -243,10 +243,16 @@ function desktop_cleanup_receipts_ready(string $directory,int $now,string $boot,
     return true;
 }
 
-/** Retry only receipts. Added wait budget: 80 ms + (2 root + 5 per job) x 250 ms = 3.08 s, plus overhead. */
-function desktop_cleanup_settled(callable $read,callable $pause='usleep',callable $clock='time'):bool
+/** A failed read over 250 ms adds no retry wait. Otherwise the retry can add
+ * 80 ms + 12 getfacl waits of 250 ms (3.08 s), plus process and filesystem overhead. */
+function desktop_cleanup_settled(callable $read,?callable $pause=null,?callable $clock=null,?callable $timer=null):bool
 {
+    $pause??='usleep';
+    $clock??='time';
+    $timer??=static fn()=>hrtime(true);
+    $start=$timer();
     if($read($clock()))return true;
+    if($timer()-$start>250000000)return false;
     $pause(80000);
     if(!$read($clock()))return false;
     error_log('[safeharbor] desktop cleanup readiness settled on retry');
