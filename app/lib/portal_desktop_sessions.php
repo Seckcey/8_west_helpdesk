@@ -440,7 +440,7 @@ function portal_desktop_handoff_take(PDO $pdo,string $id,?callable $revocationCh
         $pdo->commit();
         $_SESSION['desktop_handoff_completed']=$completed;
         if($saved!==null){
-            $_SESSION['desktop_remembered']=['id'=>$saved['id'],'expires_at'=>$saved['expires_at']];
+            $_SESSION['desktop_remembered']=['id'=>$saved['id'],'expires_at'=>$saved['expires_at'],'limit'=>$saved['limit']];
             portal_desktop_remembered_cookie($saved['token'],$saved['expires_at']);
         }elseif($companion&&$cookie!==null){
             portal_desktop_remembered_cookie(null,0);

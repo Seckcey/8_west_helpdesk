@@ -3,15 +3,22 @@ declare(strict_types=1);
 if(PHP_SAPI!=='cli')exit(2);
 function portal_csrf_token():string{return bin2hex(random_bytes(32));}
 function portal_safe_return_path(mixed $value):string{return '/portal/';}
-function cfg(string $key,mixed $default=null):mixed{return $GLOBALS['settings'][$key]??$default;}
+function cfg(string $key,mixed $default=null):mixed{
+    global $settings;
+    return array_key_exists($key,$settings)?$settings[$key]:$default;
+}
+$settings=[];
 require_once __DIR__.'/../lib/portal_render.php';
 require_once __DIR__.'/../lib/portal_desktop_remembered.php';
 function words_check(bool $ok,string $label):void{if(!$ok)throw new RuntimeException($label);}
 $_SERVER['REQUEST_URI']='/portal/desktop.php';
 $_SESSION=['desktop_companion_session'=>bin2hex(random_bytes(16))];
 $context=['identity'=>['role'=>'client_owner','display_name'=>'<test>'],'binding'=>[]];
-foreach([true,false] as $renew){
-    $settings=['portal.desktop_remember_renew_enabled'=>$renew];
+words_check(portal_desktop_remembered_renews(),'renewal defaults on');
+foreach([true,false,0,'false',null,1] as $setting){
+    $settings=['portal.desktop_remember_renew_enabled'=>$setting];
+    $renew=$setting===true;
+    words_check(portal_desktop_remembered_renews()===$renew,'renewal setting');
     ob_start();
     portal_render_desktop_remember_checkbox();
     $box=ob_get_clean();
@@ -23,12 +30,17 @@ foreach([true,false] as $renew){
         &&str_contains($box,$label.'</label>')&&str_contains($box,'aria-describedby="remember-warning"')
         &&str_contains($box,'<p id="remember-warning">'.$warning.'</p>'),'T20 checked option and warning');
 }
-foreach([[true,30],[false,1],[false,2]] as [$renew,$days]){
+foreach([
+    [true,30,null,true],[false,1,null,false],[false,2,null,false],
+    [true,1,0,false],[true,2,1,false],[true,2,86399,false],
+    [true,2,86400,true],[true,30,120*86400,true],[false,2,120*86400,false],
+] as [$renew,$days,$gap,$plain]){
     $settings=['portal.desktop_remember_renew_enabled'=>$renew];
     $_SESSION['desktop_remembered']=['id'=>1,'expires_at'=>time()+$days*86400-10];
+    if($gap!==null)$_SESSION['desktop_remembered']['limit']=$_SESSION['desktop_remembered']['expires_at']+$gap;
     $_SESSION['desktop_remembered_notice']=true;
     ob_start();portal_render_workspace($context);$html=ob_get_clean();
-    $line=$renew?'Westy stays signed in on this computer.':'This computer stays signed in for '.$days.' more '.($days===1?'day':'days').'.';
+    $line=$plain?'Westy stays signed in on this computer.':'This computer stays signed in for '.$days.' more '.($days===1?'day':'days').'.';
     words_check(str_contains($html,'Signed in as &lt;test&gt;. '.$line)&&substr_count($html,$line)===2
         &&substr_count($html,'Sign out of this computer')===2&&!str_contains($html,'Signed in as <test>'),'T20 notice and sidebar');
     words_check(preg_match('/<span id="desktop-remembered-status" role="status"[^>]*><\/span>/',$html)===1,'announcement starts empty');

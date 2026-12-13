@@ -29,10 +29,13 @@ function portal_desktop_remembered_enabled(PDO $pdo):bool
 }
 
 function portal_desktop_remembered_renews():bool
-{return !function_exists('cfg')||cfg('portal.desktop_remember_renew_enabled',true)!==false;}
+{return function_exists('cfg')&&cfg('portal.desktop_remember_renew_enabled',true)===true;}
 
 function portal_desktop_remembered_limit(string $createdAt):int
 {return strtotime($createdAt.' UTC')+PORTAL_DESKTOP_REMEMBERED_MAX_SECONDS;}
+
+function portal_desktop_remembered_can_move(int $expires,int $limit):bool
+{return $limit-$expires>=PORTAL_DESKTOP_REMEMBERED_STEP_SECONDS;}
 
 function portal_desktop_remembered_renewed(array $row,array $authority,int $now):?array
 {
@@ -40,7 +43,7 @@ function portal_desktop_remembered_renewed(array $row,array $authority,int $now)
     $limit=portal_desktop_remembered_limit($row['created_at']);
     if($limit>$now+PORTAL_DESKTOP_REMEMBERED_MAX_SECONDS)return null;
     $expires=min($now+PORTAL_DESKTOP_AUTHORITY_SECONDS,$limit);
-    if($expires-$authority['expires_at']<PORTAL_DESKTOP_REMEMBERED_STEP_SECONDS)return null;
+    if(!portal_desktop_remembered_can_move($authority['expires_at'],$expires))return null;
     $authority['issued_at']=$now;
     $authority['expires_at']=$expires;
     return $authority;
@@ -178,7 +181,7 @@ function portal_desktop_remembered_sign_out(PDO $pdo,array $context,string $refe
     return ['name'=>$selected['name'],'connection_ended'=>$confirmed];
 }
 
-/** @return array{id:int,token:string,expires_at:int} Only the consuming Companion receives the token. */
+/** @return array{id:int,token:string,expires_at:int,limit:int} Only the consuming Companion receives the token. */
 function portal_desktop_remembered_create(PDO $pdo,array $authority,string $seat,string $pairing,string $deviceName):array
 {
     if(!$pdo->inTransaction()||!portal_desktop_remembered_enabled($pdo)
@@ -204,8 +207,11 @@ function portal_desktop_remembered_create(PDO $pdo,array $authority,string $seat
             $authority['subject'],$authority['session_version'],json_encode($authority,JSON_THROW_ON_ERROR),
             mb_substr(utf8_clean($deviceName),0,200),$pairing,gmdate('Y-m-d H:i:s',$authority['expires_at'])]);
     $id=(int)$pdo->lastInsertId();
+    $q=$pdo->prepare('SELECT created_at FROM portal_desktop_remembered WHERE id=? AND tenant_id=?');
+    $q->execute([$id,$authority['tenant_id']]);
+    $limit=portal_desktop_remembered_limit($q->fetchColumn());
     portal_desktop_remembered_log('created','approved',$id,$authority['client_id']);
-    return ['id'=>$id,'token'=>$token,'expires_at'=>$authority['expires_at']];
+    return ['id'=>$id,'token'=>$token,'expires_at'=>$authority['expires_at'],'limit'=>$limit];
 }
 
 function portal_desktop_remembered_session_live(PDO $pdo):bool
@@ -349,7 +355,8 @@ function portal_desktop_remembered_resume(PDO $pdo,string $handoff,mixed $proof,
         $identity=$authority;$identity['expires_at']=min(time()+1800,$authority['expires_at']);
         $installed=true;
         $priorCsrf=portal_desktop_handoff_install($pair,$identity,$authority);
-        $_SESSION['desktop_remembered']=['id'=>$id,'expires_at'=>$authority['expires_at']];
+        $_SESSION['desktop_remembered']=['id'=>$id,'expires_at'=>$authority['expires_at'],
+            'limit'=>portal_desktop_remembered_limit($row['created_at'])];
         $verified=portal_authenticated_context($pdo,$check);
         if($verified===null){
             portal_desktop_handoff_clear();$pdo->rollBack();

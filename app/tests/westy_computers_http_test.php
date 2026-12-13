@@ -96,6 +96,16 @@ try{
     }
     $fallback='A Windows computer';
     remembered_check(count($forms)===2&&isset($forms[$name],$forms[$fallback]),'L9 displayed names');
+    foreach([1,86399,86400] as $gap){
+        $created=$blank['expires_at']-180*86400+$gap;
+        $pdo->prepare("UPDATE portal_desktop_remembered SET created_at=? WHERE $where")
+            ->execute([gmdate('Y-m-d H:i:s',$created),$blank['id'],...$scope]);
+        [$status,$near]=$http($browser);
+        $line=$gap===86400?'Each time Westy starts there, this moves later, up to '
+            .portal_format_utc(gmdate('Y-m-d H:i:s',$blank['expires_at']+$gap)).'.':'Westy will ask for a sign-in then.';
+        remembered_check($status===200&&$near->evaluate('string(//main//article[.//strong="A Windows computer"]'
+            .'//div[starts-with(.,"Stays signed in until ")]/following-sibling::div[1])')===$line,'L9 daily step');
+    }
     $configure(true,200,false);
     [$status,$fixed]=$http($browser);
     $text=$fixed->evaluate('string(//main)');

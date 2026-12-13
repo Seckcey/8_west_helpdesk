@@ -82,7 +82,7 @@ try {
             <div>Stays signed in until <?= portal_h(portal_format_utc($computer['expires_at'])) ?></div>
             <?php if (portal_desktop_remembered_renews()):
                 $limit = portal_desktop_remembered_limit($computer['created_at']);
-                if (strtotime($computer['expires_at'] . ' UTC') >= $limit): ?>
+                if (!portal_desktop_remembered_can_move(strtotime($computer['expires_at'] . ' UTC'), $limit)): ?>
               <div>Westy will ask for a sign-in then.</div>
             <?php else: ?>
               <div>Each time Westy starts there, this moves later, up to <?= portal_h(portal_format_utc(gmdate('Y-m-d H:i:s', $limit))) ?>.</div>
