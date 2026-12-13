@@ -19,6 +19,7 @@ try {
     $context = portal_authenticated_context($pdo);
     if ($context === null) { portal_require_sign_in(); exit; }
     $notice = $error = null;
+    $noticeSuccess = true;
     if ($method === 'POST') {
         if (($_SERVER['HTTP_SEC_FETCH_SITE'] ?? 'same-origin') !== 'same-origin'
             || session_request_is_cross_site_post($_SERVER) || !portal_csrf_valid($_POST['csrf'] ?? null)) {
@@ -46,7 +47,8 @@ try {
             if ($error === null) $notice = 'That computer is already signed out.';
         } else {
             $name = $result['name'];
-            $notice = $result['connection_ended']
+            $noticeSuccess = $result['connection_ended'];
+            $notice = $noticeSuccess
                 ? "Westy is signed out on $name. It will ask for a sign-in next time."
                 : "Westy is signed out on $name. If it's open there now, the chat closes right away and its connection to the computer ends within 30 minutes.";
         }
@@ -57,16 +59,18 @@ try {
 <main class="portal-devices portal-computer-access">
   <header class="portal-devices-heading">
     <div><h1>Where Westy is signed in</h1>
+      <?php if ($computers): ?>
       <p>Westy stays signed in on these computers. Sign out any you don't use or don't recognize.</p>
+      <?php endif; ?>
     </div>
     <div class="portal-devices-actions"><?php portal_westy_button(); ?></div>
   </header>
   <?php if ($error !== null): ?><p class="portal-device-notice portal-device-details" role="alert"><?= portal_h($error) ?></p><?php endif; ?>
-  <?php if ($notice !== null): ?><p class="portal-device-notice portal-device-details is-success" role="status"><?= portal_h($notice) ?></p><?php endif; ?>
+  <?php if ($notice !== null): ?><p class="portal-device-notice portal-device-details<?= $noticeSuccess ? ' is-success' : '' ?>" role="status"><?= portal_h($notice) ?></p><?php endif; ?>
   <?php if (!$computers): ?>
     <p class="portal-device-empty">Westy isn't staying signed in on any computer.</p>
   <?php else: ?>
-    <section class="portal-device-links" aria-label="Computers">
+    <section class="portal-device-links portal-westy-computers" aria-label="Computers">
       <?php foreach ($computers as $computer): ?>
       <article>
         <div class="portal-device-details">
@@ -92,7 +96,9 @@ try {
     </section>
   <?php endif; ?>
   <p>Macs, and computers where you didn't choose to stay signed in, aren't listed.</p>
+  <?php if ($computers): ?>
   <p>If you don't recognize a computer, also change your password in <a href="<?= portal_h(portal_issuer_origin()) ?>/settings.php">My settings</a>.</p>
+  <?php endif; ?>
 </main>
 <?php
     portal_page_end();

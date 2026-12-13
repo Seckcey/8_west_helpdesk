@@ -68,9 +68,10 @@ try{
     remembered_check($status===200&&$page->evaluate("string($link)")==='Where Westy is signed in'
         &&$page->evaluate('string(//main//h1)')==='Where Westy is signed in','L9 account and heading');
     $text=$page->evaluate('string(//main)');
-    foreach(["Westy stays signed in on these computers. Sign out any you don't use or don't recognize.",
-        "Macs, and computers where you didn't choose to stay signed in, aren't listed.",
-        "If you don't recognize a computer, also change your password in My settings.",
+    $intro="Westy stays signed in on these computers. Sign out any you don't use or don't recognize.";
+    $note="Macs, and computers where you didn't choose to stay signed in, aren't listed.";
+    $password="If you don't recognize a computer, also change your password in My settings.";
+    foreach([$intro,$note,$password,
         'Signed in ','Last opened ','Not opened since','Stays signed in until '] as $line)
         remembered_check(str_contains($text,$line),'L9 page wording');
     $forms=[];
@@ -104,6 +105,7 @@ try{
     $configure(true,503);
     [$status,$page]=$http($browser,$form);
     remembered_check($status===200&&$state($saved)===['state'=>'ended','end_reason'=>'signed_out_remote']
+        &&$page->query('//main//*[@role="status" and contains(@class,"portal-device-notice") and not(contains(@class,"is-success"))]')->length===1
         &&$page->evaluate('string(//main//*[@role="status"])')==="Westy is signed out on $name. If it's open there now, the chat closes right away and its connection to the computer ends within 30 minutes.",
         'L4 connection timing');
     $alreadyOut=static function(array $form)use($http,$browser):void{
@@ -117,10 +119,15 @@ try{
     [$status,$page]=$http($browser);
     remembered_check($status===200&&$page->query($link)->length===1&&str_contains($page->evaluate('string(//main)'),$fallback),'L8 saving off');
     [$status,$page]=$http($browser,$forms[$fallback]);
-    $empty="Westy isn't staying signed in on any computer.";
+    $empty=static function(DOMXPath $page)use($intro,$note,$password):bool{
+        $text=$page->evaluate('string(//main)');
+        return str_contains($text,"Westy isn't staying signed in on any computer.")&&str_contains($text,$note)
+            &&!str_contains($text,$intro)&&!str_contains($text,$password)&&$page->query('//main//article')->length===0;
+    };
     remembered_check($status===200&&$state($blank)['end_reason']==='signed_out_remote'
+        &&$page->query('//main//*[@role="status" and contains(@class,"is-success")]')->length===1
         &&$page->evaluate('string(//main//*[@role="status"])')==="Westy is signed out on $fallback. It will ask for a sign-in next time."
-        &&str_contains($page->evaluate('string(//main)'),$empty),'L8/L9 sign out and empty list');
+        &&$empty($page),'L8/L9 sign out and empty list');
     $configure(true,200);
     $pdo->beginTransaction();
     $expiring=portal_desktop_remembered_create($pdo,$identity,cfg('fixture_seat'),bin2hex(random_bytes(16)),'');
@@ -133,6 +140,6 @@ try{
     remembered_check(file_get_contents($runtime.'/actions')==="sign_out\nsign_out\n",'L5 expired selection');
     $pdo->exec('DROP TABLE portal_desktop_remembered');
     [$status,$page]=$http($browser);
-    remembered_check($status===200&&$page->query($link)->length===0&&str_contains($page->evaluate('string(//main)'),$empty),'L8 table absent');
+    remembered_check($status===200&&$page->query($link)->length===1&&$empty($page),'L8 table absent');
     echo "PASS Westy computers HTTP\n";
 }finally{proc_terminate($process);proc_close($process);}
