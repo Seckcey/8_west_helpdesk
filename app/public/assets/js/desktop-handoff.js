@@ -1,7 +1,12 @@
 (() => {
   'use strict';
+  const account = document.getElementById('desktop-remembered-status');
+  if (account) requestAnimationFrame(() => requestAnimationFrame(() => {
+    account.textContent = account.dataset.message;
+  }));
   document.getElementById('desktop-remembered-close')?.addEventListener('click', () => {
     document.getElementById('desktop-remembered-notice').remove();
+    document.getElementById('portal-content').focus();
   });
   const root = document.getElementById('desktop-handoff');
   if (!root) return;
@@ -40,10 +45,10 @@
         status.textContent = 'Westy needs to reconnect. Choose Reconnect Westy.';
         return;
       }
-      if (resume && result.resume === 'no') {
+      if (resume && result.resume === 'no' && result.kept !== true) {
         const notice = document.getElementById('desktop-handoff-notice');
-        notice.textContent = "This computer's saved sign-in has ended. Sign in again to continue.";
         notice.hidden = false;
+        notice.textContent = "This computer's saved sign-in has ended. Sign in again to continue.";
       }
       if (resume && result.resume === 'later') nextResume = Date.now() + 15000;
       status.textContent = nextResume === null ? 'Waiting for sign-in to finish.' : "Westy can't check your sign-in right now. Trying again.";

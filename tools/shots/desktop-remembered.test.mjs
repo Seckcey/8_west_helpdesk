@@ -5,10 +5,13 @@ import {readFile} from 'node:fs/promises';
 import {runInNewContext} from 'node:vm';
 
 const source = await readFile(new URL('../../app/public/assets/js/desktop-handoff.js', import.meta.url), 'utf8');
-async function page(reply, hasProof = true, hasCookie = true) {
+async function page(reply, hasProof = true, hasCookie = true, kept = false) {
   const proof = randomBytes(32).toString('hex');
   const root = {dataset: {handoff: 'h', csrf: 'c', resume: hasCookie ? '1' : undefined}};
-  const status = {}, notice = {hidden: true}, calls = [], timers = [];
+  const status = {}, notice = {hidden: true, set textContent(value) {
+    this.visibleAtUpdate = !this.hidden;
+    this.text = value;
+  }, get textContent() { return this.text; }}, calls = [], timers = [];
   const state = {calls, status, notice, reloads: 0};
   let now = 0;
   runInNewContext(source, {
@@ -19,7 +22,7 @@ async function page(reply, hasProof = true, hasCookie = true) {
     async fetch(url, options) {
       const input = JSON.parse(options.body);
       calls.push({input, now, csrf: options.headers['X-Portal-CSRF']});
-      return {ok: true, json: async () => input.resume ? {ok: true, ready: reply === 'done', resume: reply} : {ok: true, ready: false}};
+      return {ok: true, json: async () => input.resume ? {ok: true, ready: reply === 'done', resume: reply, kept} : {ok: true, ready: false}};
     }
   });
   state.advance = async ms => {
@@ -51,6 +54,7 @@ test('a refusal preserves ordinary polling and reconnect stops it', async () => 
   const p = await page('no');
   await p.advance(3000);
   assert.equal(p.notice.hidden, false);
+  assert.equal(p.notice.visibleAtUpdate, true);
   assert.equal(p.notice.textContent, "This computer's saved sign-in has ended. Sign in again to continue.");
   assert.equal(p.calls.filter(c => c.input.resume).length, 1);
   assert.ok(p.calls.some(c => !c.input.resume));
@@ -58,6 +62,25 @@ test('a refusal preserves ordinary polling and reconnect stops it', async () => 
   await reconnect.advance(30000);
   assert.equal(reconnect.calls.length, 1);
   assert.equal(reconnect.status.textContent, 'Westy needs to reconnect. Choose Reconnect Westy.');
+});
+test('a retained sign-in offers browser approval without an end notice', async () => {
+  const p = await page('no', true, true, true);
+  await p.advance(3000);
+  assert.equal(p.notice.hidden, true);
+  assert.ok(p.calls.some(c => !c.input.resume));
+});
+test('the restored account is announced and closing the notice focuses the workspace', () => {
+  let close, removed = false, focused = false;
+  const elements = {
+    'desktop-remembered-notice': {remove() { removed = true; }},
+    'desktop-remembered-status': {textContent: '', dataset: {message: 'Signed in.'}},
+    'desktop-remembered-close': {addEventListener(type, fn) { close = fn; }},
+    'portal-content': {focus() { focused = true; }}
+  };
+  runInNewContext(source, {document: {getElementById: id => elements[id]}, requestAnimationFrame: fn => fn()});
+  assert.equal(elements['desktop-remembered-status'].textContent, 'Signed in.');
+  close();
+  assert.ok(removed && focused);
 });
 test('temporary failure keeps ordinary approval working and retries every 15 seconds for four minutes only', async () => {
   const p = await page('later');

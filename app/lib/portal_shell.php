@@ -118,7 +118,20 @@ function portal_shell_start(array $context): void
   <?php endif; ?>
   <div class="portal-account-help"><a class="portal-account-action" href="/portal/guide.php">Portal guide</a>
   <?php if (!$direct): ?><a class="portal-account-action" href="/portal/guide.php#contact">Contact support</a><?php endif; ?></div>
-  <form method="post" action="/portal/logout.php" id="portal-account-logout"><input type="hidden" name="csrf" value="<?= portal_h(portal_csrf_token()) ?>"><?php if(isset($_SESSION['desktop_companion_session'])): ?><input type="hidden" name="window" value="companion"><?php endif; ?><button type="submit" class="portal-account-action portal-account-signout"><?= $remembered === null ? 'Sign out' : 'Sign out of this computer' ?></button></form>
+  <form method="post" action="/portal/logout.php" id="portal-account-logout">
+    <?php $logoutCsrf = portal_csrf_token(); ?>
+    <input type="hidden" name="csrf" value="<?= portal_h($logoutCsrf) ?>">
+    <?php if (isset($_SESSION['desktop_companion_session'])): ?>
+      <input type="hidden" name="window" value="companion">
+      <?php
+      require_once __DIR__.'/portal_desktop_remembered.php';
+      $cookie = $_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE] ?? null;
+      if (portal_desktop_remembered_hex($cookie)): ?>
+        <input type="hidden" name="saved_logout" value="<?= portal_h(portal_desktop_remembered_logout_proof($logoutCsrf, $cookie)) ?>">
+      <?php endif; ?>
+    <?php endif; ?>
+    <button type="submit" class="portal-account-action portal-account-signout"><?= $remembered === null ? 'Sign out' : 'Sign out of this computer' ?></button>
+  </form>
 </section></aside>
 <div class="portal-content" id="portal-content" tabindex="-1">
 <?php
@@ -144,7 +157,7 @@ function portal_westy_widget(array $context): void
 <?php if (!empty($context['workspace']) && ($_SESSION['desktop_remembered_notice'] ?? false) === true && ($line = portal_desktop_remembered_line()) !== null):
     unset($_SESSION['desktop_remembered_notice']); ?>
 <div id="desktop-remembered-notice" class="card">
-  <span role="status">Signed in as <?= portal_h($context['identity']['display_name']) ?>. <?= portal_h($line) ?></span>
+  <span id="desktop-remembered-status" role="status" data-message="Signed in as <?= portal_h($context['identity']['display_name']) ?>. <?= portal_h($line) ?>"></span>
   <button type="submit" form="portal-account-logout" class="btn-link">Sign out of this computer</button>
   <button type="button" id="desktop-remembered-close" class="btn-link">Close</button>
 </div>

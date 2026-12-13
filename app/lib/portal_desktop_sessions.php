@@ -10,7 +10,12 @@ function portal_desktop_prune(PDO $pdo):array
 {
     $handoffs=$pdo->exec('DELETE FROM portal_desktop_handoffs WHERE expires_at<=UTC_TIMESTAMP() ORDER BY expires_at LIMIT 100');
     $bindings=$pdo->exec('DELETE FROM portal_desktop_bindings WHERE expires_at<=UTC_TIMESTAMP() ORDER BY expires_at LIMIT 100');
-    return ['handoffs'=>$handoffs,'bindings'=>$bindings]+portal_desktop_remembered_prune($pdo);
+    $counts=['handoffs'=>$handoffs,'bindings'=>$bindings];
+    try{return $counts+portal_desktop_remembered_prune($pdo);}
+    catch(Throwable){
+        portal_desktop_remembered_log('refused','cleanup_unavailable',0,0);
+        return $counts;
+    }
 }
 
 function portal_desktop_origin():string
@@ -119,10 +124,10 @@ function portal_desktop_context(PDO $pdo,array $context,string $conversation,?st
     if(count($tasks)===1)$context['desktop']=$tasks[0];
     return $context;
 }
-function portal_desktop_bind(PDO $pdo,array $context,string $pair,?callable $transport=null):array
+function portal_desktop_bind(PDO $pdo,array $context,string $pair,?callable $transport=null,?bool &$bound=null):array
 {
     if(!portal_desktop_id($pair))throw new PortalDesktopException('invalid_request',400);
-    $state=portal_desktop_request($context,'bind',['session_id'=>$pair],$transport);
+    $state=portal_desktop_request($context,'bind',['session_id'=>$pair],$transport,$bound);
     $scope=portal_westy_scope($pdo,$context);
     if(($state['session_id']??null)!==$pair||!is_int($state['expires_at']??null))throw new PortalDesktopException('invalid_response');
     $q=$pdo->prepare('SELECT scope_key FROM portal_desktop_bindings WHERE session_id=?');$q->execute([$pair]);$existing=$q->fetchColumn();
@@ -389,15 +394,27 @@ function portal_desktop_handoff_take(PDO $pdo,string $id,?callable $revocationCh
         if($context===null)throw new PortalDesktopException('sign_in',401);
         $completed=portal_desktop_handoff_consume($pdo,$row,$context,$priorCsrf);
         $saved=null;
-        if($companion&&($envelope['remember']??null)===true&&portal_desktop_remembered_hex($envelope['seat']??null)
-            &&!array_key_exists('customer_access',$identity)&&portal_desktop_remembered_enabled($pdo)){
-            $pdo->exec('SAVEPOINT before_remember');
+        $cookie=$_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]??null;
+        if($companion){
             try{
-                $saved=portal_desktop_remembered_create($pdo,$envelope['authority'],$envelope['seat'],$row['pairing_id'],$envelope['device_name']??'');
+                if(($envelope['remember']??null)===true&&portal_desktop_remembered_hex($envelope['seat']??null)
+                    &&!array_key_exists('customer_access',$identity)&&portal_desktop_remembered_enabled($pdo)){
+                    $saved=portal_desktop_remembered_create($pdo,$envelope['authority'],$envelope['seat'],$row['pairing_id'],$envelope['device_name']??'');
+                }elseif(portal_desktop_remembered_hex($cookie)&&portal_desktop_remembered_installed($pdo)){
+                    portal_desktop_remembered_forget($pdo,$cookie);
+                }
+                if(!$pdo->inTransaction())throw new PortalDesktopException('storage');
             }catch(Throwable){
-                // Optional storage must not undo a valid ordinary handoff.
-                $pdo->exec('ROLLBACK TO SAVEPOINT before_remember');
+                // Retry only ordinary consumption, under a new lock on the exact original approval.
+                if($pdo->inTransaction())$pdo->rollBack();
+                $saved=null;
                 portal_desktop_remembered_log('refused','storage',0,$identity['client_id']);
+                $pdo->beginTransaction();
+                $q->execute([$id,$row['browser_session_hash']]);
+                if($q->fetch(PDO::FETCH_ASSOC)!==$row)throw new PortalDesktopException('pairing_used');
+                $context=portal_authenticated_context($pdo,$revocationCheck,null,$accessTransport);
+                if($context===null||$context['identity']!==$identity)throw new PortalDesktopException('sign_in',401);
+                $completed=portal_desktop_handoff_consume($pdo,$row,$context,$priorCsrf);
             }
         }
         $pdo->commit();
@@ -405,8 +422,7 @@ function portal_desktop_handoff_take(PDO $pdo,string $id,?callable $revocationCh
         if($saved!==null){
             $_SESSION['desktop_remembered']=['id'=>$saved['id'],'expires_at'=>$saved['expires_at']];
             portal_desktop_remembered_cookie($saved['token'],$saved['expires_at']);
-        }elseif($companion&&isset($_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE])){
-            // An ordinary approval must not leave a previous person's cookie in this profile.
+        }elseif($companion&&$cookie!==null){
             portal_desktop_remembered_cookie(null,0);
         }
         return true;

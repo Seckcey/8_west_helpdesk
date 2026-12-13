@@ -22,12 +22,20 @@ foreach([1,2] as $days){
     $line='This computer stays signed in for '.$days.' more '.($days===1?'day':'days').'.';
     words_check(str_contains($html,'Signed in as &lt;test&gt;. '.$line)&&substr_count($html,$line)===2
         &&substr_count($html,'Sign out of this computer')===2&&!str_contains($html,'Signed in as <test>'),'T20 notice and sidebar');
+    words_check(preg_match('/<span id="desktop-remembered-status" role="status"[^>]*><\/span>/',$html)===1,'announcement starts empty');
     ob_start();portal_render_workspace($context);$again=ob_get_clean();
     words_check(substr_count($again,$line)===1&&!str_contains($again,'Signed in as '),'notice appears once');
 }
 unset($_SESSION['desktop_remembered']);
 ob_start();portal_render_workspace($context);$ordinary=ob_get_clean();
 words_check(!str_contains($ordinary,'Sign out of this computer')&&str_contains($ordinary,'>Sign out</button>'),'ordinary session unchanged');
+$_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]=bin2hex(random_bytes(32));
+ob_start();portal_render_workspace($context);$ordinary=ob_get_clean();
+words_check(str_contains($ordinary,'name="saved_logout"')&&!str_contains($ordinary,$_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]),'Companion form covers the presented cookie');
+unset($_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]);
 ob_start();portal_render_signed_out(false);$out=ob_get_clean();
 words_check(str_contains($out,'This computer will ask you to sign in next time.'),'T20 signed out');
+ob_start();portal_render_signed_out(true,true);$pending=ob_get_clean();
+words_check(!str_contains($pending,'will ask you to sign in next time')&&!str_contains($pending,'signed out of Westy')
+    &&str_contains($pending,'could not confirm'),'unconfirmed saved sign-out');
 echo "PASS remembered desktop wording\n";

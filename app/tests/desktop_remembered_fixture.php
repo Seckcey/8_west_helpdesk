@@ -53,6 +53,18 @@ function portal_desktop_transport(string $body,array $headers):array
     return ['status'=>200,'body'=>json_encode(['contract'=>PORTAL_DESKTOP_CONTEXT,'ok'=>true,'result'=>$result])];
 }
 PHP);
+$devices=$runtime.'/lib/portal_devices.php';
+$copy=str_replace('function portal_devices_transport(','function unused_devices_transport(',file_get_contents($devices),$n);
+if($n!==1)throw new RuntimeException('Access fixture unavailable');
+file_put_contents($devices,$copy.<<<'PHP'
+
+function portal_devices_transport(string $endpoint,string $body,array $headers):array
+{
+    if(json_decode($body,true)['action']!=='access_resolve')throw new RuntimeException('Unexpected access request');
+    return ['status'=>200,'body'=>json_encode(['contract'=>PORTAL_DEVICES_CONTEXT,'ok'=>true,
+        'result'=>['item'=>cfg('fixture_access'),'automatic'=>false]])];
+}
+PHP);
 require $runtime.'/tests/portal_westy_fixture.php';
 require_once $runtime.'/lib/portal_desktop_sessions.php';
 portal_westy_fixture_sql($pdo,__DIR__.'/../db/schema.sql');

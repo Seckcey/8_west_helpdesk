@@ -24,8 +24,8 @@ try{
         header('Cache-Control: no-store, private');
         if($resume){
             if(!portal_csrf_valid($csrf))json_out(['ok'=>false,'reason'=>'sign_in'],403);
-            $result=portal_desktop_remembered_resume(db(),$input['handoff'],$input['companion_proof'],$_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]??null);
-            json_out(['ok'=>true,'ready'=>$result==='done','resume'=>$result]);
+            $result=portal_desktop_remembered_resume(db(),$input['handoff'],$input['companion_proof'],$_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]??null,null,null,$kept);
+            json_out(['ok'=>true,'ready'=>$result==='done','resume'=>$result]+($kept?['kept'=>true]:[]));
         }
         $completed=is_string($csrf)&&portal_desktop_handoff_completed(db(),$input['handoff'],$csrf);
         if(!$completed&&!portal_csrf_valid($csrf))throw new PortalDesktopException('sign_in',403);

@@ -165,7 +165,8 @@ return [
         // Must stay true in production. False exists only for disposable local
         // rendered fixtures whose app_env is dev and which carry no live data.
         'cookie_secure' => true,
-        // Set false to stop saving and restoring Windows Companion sign-ins.
+        // False stops saving and restoring Windows Companion sign-ins and signs out
+        // sessions using a saved sign-in on their next request, including newly approved ones.
         // Defaults to true. Requires migration 043 and a seat from the desktop service.
         'desktop_remember_enabled' => true,
         // Private persistent state outside the deploy tree, shared by workers.
