@@ -84,3 +84,10 @@
 .portal-computer-access .portal-device-links strong{overflow-wrap:anywhere}
 @media(max-width:620px){.portal-access-link button{flex:1 1 100%}}
 .portal-devices.portal-computer-access>.portal-device-setup{margin-bottom:24px}
+
+.portal-westy-computers article:first-child{border-top:0}
+.portal-westy-computers .portal-device-details strong{font-weight:800;color:var(--text-strong)}
+@media(max-width:480px){
+  .portal-computer-access .portal-westy-computers article>div{flex-basis:100%}
+  .portal-westy-computers .btn-link{padding-left:0}
+}

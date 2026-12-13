@@ -64,16 +64,98 @@ function portal_desktop_remembered_forget(PDO $pdo,string $cookie):void
     if($id!==false)portal_desktop_remembered_end($pdo,(int)$id,'signed_out');
 }
 
+const PORTAL_DESKTOP_REMEMBERED_END_SQL="UPDATE portal_desktop_remembered SET state='ended',token_hash=NULL,
+    authority_json=NULL,end_reason=?,ended_at=UTC_TIMESTAMP() WHERE id=? AND state='active'";
+
 function portal_desktop_remembered_end(PDO $pdo,int $id,string $reason):bool
 {
-    $q=$pdo->prepare("UPDATE portal_desktop_remembered SET state='ended',token_hash=NULL,authority_json=NULL,
-        end_reason=?,ended_at=UTC_TIMESTAMP() WHERE id=? AND state='active'");
+    $q=$pdo->prepare(PORTAL_DESKTOP_REMEMBERED_END_SQL);
     $q->execute([$reason,$id]);
     if(!$q->rowCount())return false;
     $q=$pdo->prepare('SELECT client_id FROM portal_desktop_remembered WHERE id=?');
     $q->execute([$id]);
     portal_desktop_remembered_log('ended',$reason,$id,(int)$q->fetchColumn());
     return true;
+}
+
+const PORTAL_DESKTOP_REMEMBERED_PERSON_SQL='tenant_id=? AND client_id=? AND binding_id=? AND subject=?';
+
+/** Only a verified direct portal identity can manage its own saved sign-ins. */
+function portal_desktop_remembered_person(array $context):?array
+{
+    $identity=$context['identity'];
+    if(array_key_exists('customer_access',$identity))return null;
+    return [$identity['tenant_id'],$identity['client_id'],$identity['binding_id'],$identity['subject']];
+}
+
+function portal_desktop_remembered_reference(int $id):string
+{
+    return hash_hmac('sha256',(string)$id,portal_csrf_token());
+}
+
+function portal_desktop_remembered_list(PDO $pdo,array $context):array
+{
+    $person=portal_desktop_remembered_person($context);
+    if($person===null||!portal_desktop_remembered_installed($pdo))return [];
+    $q=$pdo->prepare('SELECT id,device_name,created_at,last_used_at,expires_at FROM portal_desktop_remembered WHERE '
+        .PORTAL_DESKTOP_REMEMBERED_PERSON_SQL." AND state='active' AND expires_at>UTC_TIMESTAMP() ORDER BY created_at DESC,id DESC");
+    $q->execute($person);
+    $items=[];
+    foreach($q->fetchAll(PDO::FETCH_ASSOC) as $row){
+        $id=(int)$row['id'];
+        $name=trim($row['device_name']);
+        $items[]=['id'=>$id,'reference'=>portal_desktop_remembered_reference($id),'name'=>$name===''?'A Windows computer':$name,
+            'current'=>($_SESSION['desktop_remembered']['id']??null)===$id,
+            'created_at'=>$row['created_at'],'last_used_at'=>$row['last_used_at'],'expires_at'=>$row['expires_at']];
+    }
+    return $items;
+}
+
+/** @return array{name:string,connection_ended:bool}|null */
+function portal_desktop_remembered_sign_out(PDO $pdo,array $context,string $reference,?callable $transport=null):?array
+{
+    if(!portal_desktop_remembered_hex($reference)||$pdo->inTransaction())return null;
+    $person=portal_desktop_remembered_person($context);
+    if($person===null)return null;
+    $selected=null;
+    foreach(portal_desktop_remembered_list($pdo,$context) as $item){
+        if(!$item['current']&&hash_equals($item['reference'],$reference)){
+            $selected=$item;
+            break;
+        }
+    }
+    if($selected===null)return null;
+    $id=$selected['id'];
+    $client=$context['identity']['client_id'];
+    $scope=PORTAL_DESKTOP_REMEMBERED_PERSON_SQL.' AND expires_at>UTC_TIMESTAMP()';
+    try{
+        $pdo->beginTransaction();
+        $q=$pdo->prepare("SELECT last_pairing_id FROM portal_desktop_remembered WHERE id=? AND state='active' AND "
+            .$scope.' FOR UPDATE');
+        $q->execute([$id,...$person]);
+        $row=$q->fetch(PDO::FETCH_ASSOC);
+        if(!$row){$pdo->rollBack();return null;}
+        $end=$pdo->prepare(PORTAL_DESKTOP_REMEMBERED_END_SQL.' AND '.$scope);
+        $end->execute(['signed_out_remote',$id,...$person]);
+        if($end->rowCount()!==1){$pdo->rollBack();return null;}
+        $pdo->commit();
+    }catch(Throwable){
+        if($pdo->inTransaction())$pdo->rollBack();
+        return null;
+    }
+    portal_desktop_remembered_log('ended','signed_out_remote',$id,$client);
+    $confirmed=false;
+    $pair=$row['last_pairing_id'];
+    if(portal_desktop_id($pair)){
+        try{
+            $reply=portal_desktop_request($context,'sign_out',['session_id'=>$pair],$transport);
+            $confirmed=in_array($reply['state']??null,['revoked','expired'],true);
+        }catch(Throwable){
+            // The saved sign-in has already ended.
+        }
+    }
+    if(!$confirmed)portal_desktop_remembered_log('refused','remote_sign_out_unconfirmed',$id,$client);
+    return ['name'=>$selected['name'],'connection_ended'=>$confirmed];
 }
 
 /** @return array{id:int,token:string,expires_at:int} Only the consuming Companion receives the token. */
