@@ -64,15 +64,16 @@ function portal_desktop_remembered_forget(PDO $pdo,string $cookie):void
     if($id!==false)portal_desktop_remembered_end($pdo,(int)$id,'signed_out');
 }
 
-function portal_desktop_remembered_end(PDO $pdo,int $id,string $reason):void
+function portal_desktop_remembered_end(PDO $pdo,int $id,string $reason):bool
 {
     $q=$pdo->prepare("UPDATE portal_desktop_remembered SET state='ended',token_hash=NULL,authority_json=NULL,
         end_reason=?,ended_at=UTC_TIMESTAMP() WHERE id=? AND state='active'");
     $q->execute([$reason,$id]);
-    if(!$q->rowCount())return;
+    if(!$q->rowCount())return false;
     $q=$pdo->prepare('SELECT client_id FROM portal_desktop_remembered WHERE id=?');
     $q->execute([$id]);
     portal_desktop_remembered_log('ended',$reason,$id,(int)$q->fetchColumn());
+    return true;
 }
 
 /** @return array{id:int,token:string,expires_at:int} Only the consuming Companion receives the token. */
@@ -145,10 +146,11 @@ function portal_desktop_remembered_authority(array $row):?array
 }
 
 /** Leave the pending handoff available to ordinary browser approval. */
-function portal_desktop_remembered_refuse(PDO $pdo,array $row,string $reason,bool $end=false,string $result='no'):string
+function portal_desktop_remembered_refuse(PDO $pdo,array $row,?bool &$kept,string $reason,bool $end=false,string $result='no'):string
 {
-    if($end)portal_desktop_remembered_end($pdo,(int)$row['id'],$reason);
+    $ended=$end&&portal_desktop_remembered_end($pdo,(int)$row['id'],$reason);
     $pdo->commit();
+    $kept=!$ended;
     if($end)portal_desktop_remembered_cookie(null,0);
     portal_desktop_remembered_log('refused',$reason,(int)$row['id'],(int)$row['client_id']);
     return $result;
@@ -157,7 +159,7 @@ function portal_desktop_remembered_refuse(PDO $pdo,array $row,string $reason,boo
 function portal_desktop_remembered_resume(PDO $pdo,string $handoff,mixed $proof,mixed $cookie,
     ?callable $revocationCheck=null,?callable $transport=null,?bool &$kept=null):string
 {
-    $kept=false;
+    $kept=null;
     if(!portal_desktop_remembered_hex($cookie)||!portal_desktop_id($handoff)
         ||($_SERVER['HTTP_SEC_FETCH_SITE']??'same-origin')!=='same-origin'
         ||!portal_desktop_remembered_enabled($pdo)||session_status()!==PHP_SESSION_ACTIVE
@@ -183,21 +185,21 @@ function portal_desktop_remembered_resume(PDO $pdo,string $handoff,mixed $proof,
         $q->execute([hash('sha256',$cookie)]);$row=$q->fetch(PDO::FETCH_ASSOC);
         if(!$row){
             $pdo->rollBack();portal_desktop_remembered_cookie(null,0);
+            $kept=false;
             portal_desktop_remembered_log('refused','unknown',0,0);return 'no';
         }
         $id=(int)$row['id'];
         if($row['expired']||strtotime($row['expires_at'].' UTC')<=time())
-            return portal_desktop_remembered_refuse($pdo,$row,'expired',true);
+            return portal_desktop_remembered_refuse($pdo,$row,$kept,'expired',true);
         if(!$row['new_window']&&(int)$row['attempt_count']>=12){
-            $kept=true;
-            return portal_desktop_remembered_refuse($pdo,$row,'rate_limit');
+            return portal_desktop_remembered_refuse($pdo,$row,$kept,'rate_limit');
         }
         $pdo->prepare($row['new_window']
             ?'UPDATE portal_desktop_remembered SET attempt_count=1,attempt_window_at=UTC_TIMESTAMP() WHERE id=?'
             :'UPDATE portal_desktop_remembered SET attempt_count=attempt_count+1 WHERE id=?')->execute([$id]);
 
         $authority=portal_desktop_remembered_authority($row);
-        if($authority===null)return portal_desktop_remembered_refuse($pdo,$row,'invalid',true);
+        if($authority===null)return portal_desktop_remembered_refuse($pdo,$row,$kept,'invalid',true);
         $feed=$revocationCheck??[portal_oidc_client(),'isRevoked'];
         $check=static function(string $subject,string $version)use($feed):bool{
             $revoked=$feed($subject,$version);
@@ -205,9 +207,9 @@ function portal_desktop_remembered_resume(PDO $pdo,string $handoff,mixed $proof,
             return $revoked;
         };
         if($check($authority['subject'],$authority['session_version']))
-            return portal_desktop_remembered_refuse($pdo,$row,'id_changed',true);
+            return portal_desktop_remembered_refuse($pdo,$row,$kept,'id_changed',true);
         $binding=portal_identity_binding($pdo,$authority);
-        if($binding===null)return portal_desktop_remembered_refuse($pdo,$row,'access_ended',true);
+        if($binding===null)return portal_desktop_remembered_refuse($pdo,$row,$kept,'access_ended',true);
         $context=['identity'=>$authority,'binding'=>$binding];
         try{
             foreach(['preview','bind'] as $action){
@@ -216,9 +218,8 @@ function portal_desktop_remembered_resume(PDO $pdo,string $handoff,mixed $proof,
                 if(($state['session_id']??null)!==$pair)throw new PortalDesktopException('invalid_response');
                 if(!portal_desktop_remembered_hex($state['seat']??null)||!hash_equals($row['seat_hash'],hash('sha256',$state['seat']))){
                     $mismatch=portal_desktop_remembered_hex($state['seat']??null);
-                    $kept=!$mismatch&&!$bound;
                     if($bound)$pdo->exec('ROLLBACK TO SAVEPOINT before_bind');
-                    return portal_desktop_remembered_refuse($pdo,$row,$mismatch?'seat_mismatch':'no_seat',$mismatch,$bound?'reconnect':'no');
+                    return portal_desktop_remembered_refuse($pdo,$row,$kept,$mismatch?'seat_mismatch':'no_seat',$mismatch,$bound?'reconnect':'no');
                 }
                 if(!$bound)$pdo->exec('SAVEPOINT before_bind');
                 if($bound&&$state['expires_at']<=time())throw new PortalDesktopException('invalid_response');
@@ -227,10 +228,9 @@ function portal_desktop_remembered_resume(PDO $pdo,string $handoff,mixed $proof,
             if($bound)throw $error;
             if($error->requestRejected&&$error->status>=400&&$error->status<500){
                 if(in_array($error->reason,['actor_unavailable','read_only','device_unavailable','device_reassigned','wrong_company','customer_unavailable'],true))
-                    return portal_desktop_remembered_refuse($pdo,$row,$error->reason,true);
+                    return portal_desktop_remembered_refuse($pdo,$row,$kept,$error->reason,true);
                 if(in_array($error->reason,['session_unavailable','session_expired','pairing_already_used'],true)){
-                    $kept=true;
-                    return portal_desktop_remembered_refuse($pdo,$row,$error->reason);
+                    return portal_desktop_remembered_refuse($pdo,$row,$kept,$error->reason);
                 }
             }
             throw $error;

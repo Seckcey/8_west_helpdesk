@@ -30,7 +30,9 @@ without a seat keep the ordinary handoff.
 The deadline starts at browser approval. Only the Companion that proves the
 pairing receives the persistent, host-only, HttpOnly, SameSite=Strict cookie
 scoped to `/portal/` for desktop sign-in and sign-out. Its Secure setting follows the portal session.
-The database stores hashes of the random token and seat. The service derives
+The saved sign-in record stores hashes of the random token and seat. The handoff
+row holds the seat value until the window takes the approval or the five-minute
+handoff expires and cleanup removes it. The service derives
 the seat from the tenant, customer, agent, installation identifier and Windows
 account. Only the service's preview and bind replies supply it. Neither the seat
 nor the token is exposed to page scripts.
@@ -101,7 +103,7 @@ Milepost service. Provision credentials through the existing protected procedure
 never put values in source, browser JavaScript, native configuration or logs.
 This contract cannot reuse generic service authorization.
 
-Westy's saved sign-ins do not depend on any secret. `desktop_companion.service_secret` is a different secret, shared with Safeharbor. Changing it (both servers together) ends no saved sign-in: Westy windows opened in the previous 30 minutes need one Reconnect, and nothing is logged as theft.
+Westy's saved sign-ins do not depend on any secret. `desktop_companion.service_secret` is a different secret, shared with Safeharbor. Changing it (both servers together) ends no saved sign-in: Westy windows opened in the previous 30 minutes need one Reconnect, and no warning is logged.
 
 Release the service's seat support first. Apply
 `app/db/migrations/043_portal_desktop_remembered.sql` through the established
@@ -110,6 +112,14 @@ DELETE on `portal_desktop_remembered`. The feature defaults on with the table
 present. Set `portal.desktop_remember_enabled` to `false` to disable saving
 and restoring sign-ins. This also signs out every session using a saved sign-in
 on its next request, including sessions just approved with the box checked.
+The switch leaves saved records intact. Turning it back on before they expire
+makes them usable again if the cookie, seat and access checks still pass.
+
+To end one person's saved sign-in, ask them to choose **Sign out of this computer**
+in the Westy window, or remove their portal access. Westy ends the record the
+next time it checks that access during restore. A new browser-approved sign-in
+in the same Westy window also ends the saved sign-in that window presents.
+
 Missing storage or a missing seat leaves ordinary
 sign-in available. Rolling the application back leaves the additive table in
 place and older code ignores the cookie.

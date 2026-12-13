@@ -5,7 +5,7 @@ import {readFile} from 'node:fs/promises';
 import {runInNewContext} from 'node:vm';
 
 const source = await readFile(new URL('../../app/public/assets/js/desktop-handoff.js', import.meta.url), 'utf8');
-async function page(reply, hasProof = true, hasCookie = true, kept = false) {
+async function page(reply, hasProof = true, hasCookie = true, kept) {
   const proof = randomBytes(32).toString('hex');
   const root = {dataset: {handoff: 'h', csrf: 'c', resume: hasCookie ? '1' : undefined}};
   const status = {}, notice = {hidden: true, set textContent(value) {
@@ -51,7 +51,7 @@ test('only a cookie and fragment together start a resume, success reloads once',
   }
 });
 test('a refusal preserves ordinary polling and reconnect stops it', async () => {
-  const p = await page('no');
+  const p = await page('no', true, true, false);
   await p.advance(3000);
   assert.equal(p.notice.hidden, false);
   assert.equal(p.notice.visibleAtUpdate, true);
@@ -62,6 +62,13 @@ test('a refusal preserves ordinary polling and reconnect stops it', async () => 
   await reconnect.advance(30000);
   assert.equal(reconnect.calls.length, 1);
   assert.equal(reconnect.status.textContent, 'Westy needs to reconnect. Choose Reconnect Westy.');
+});
+test('a refusal without a record outcome continues ordinary sign-in silently', async () => {
+  const p = await page('no');
+  await p.advance(3000);
+  assert.equal(p.notice.hidden, true);
+  assert.equal(p.notice.textContent, undefined);
+  assert.ok(p.calls.some(c => !c.input.resume));
 });
 test('a retained sign-in offers browser approval without an end notice', async () => {
   const p = await page('no', true, true, true);

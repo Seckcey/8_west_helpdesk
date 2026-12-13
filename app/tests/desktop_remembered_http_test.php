@@ -129,5 +129,12 @@ try{
                 &&!str_contains($page,'Contact support before anyone else uses this computer.'),'T15 second submission makes no saved sign-in claim');
         }
     }
+    $pdo->prepare('UPDATE portal_desktop_remembered SET expires_at=UTC_TIMESTAMP()-INTERVAL 1 SECOND WHERE id=?')->execute([$record]);
+    [$pair,$handoff,$token,$session]=$start($m[1]);
+    $input=json_encode(['handoff'=>$handoff,'companion_proof'=>remembered_proof($pair),'resume'=>true]);
+    [$status,$body]=$http('/portal/desktop.php',$session.'; '.$m[1],$input,['X-Portal-CSRF: '.$token]);
+    $q=$pdo->prepare('SELECT state FROM portal_desktop_remembered WHERE id=?');$q->execute([$record]);
+    remembered_check($status===200&&json_decode($body,true)===['ok'=>true,'ready'=>false,'resume'=>'no','kept'=>false]
+        &&$q->fetchColumn()==='ended','T4 explicit end notice');
     echo "PASS remembered desktop HTTP\n";
 }finally{proc_terminate($process);proc_close($process);}

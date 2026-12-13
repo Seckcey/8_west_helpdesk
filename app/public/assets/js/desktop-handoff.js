@@ -45,7 +45,7 @@
         status.textContent = 'Westy needs to reconnect. Choose Reconnect Westy.';
         return;
       }
-      if (resume && result.resume === 'no' && result.kept !== true) {
+      if (resume && result.resume === 'no' && result.kept === false) {
         const notice = document.getElementById('desktop-handoff-notice');
         notice.hidden = false;
         notice.textContent = "This computer's saved sign-in has ended. Sign in again to continue.";

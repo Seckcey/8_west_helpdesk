@@ -77,15 +77,23 @@ remembered_check($marker['expires_at']>=$before+2592000&&$marker['expires_at']<=
 $saved=remembered_new();$original=remembered_row($saved);
 [$id,$proof]=remembered_pair();
 foreach([null,bin2hex(random_bytes(32))] as $bad)
-    remembered_check(portal_desktop_remembered_resume($pdo,$id,$bad,$saved['token'])==='no'&&remembered_row($saved)===$original,'T6 invalid proof');
+    remembered_check(portal_desktop_remembered_resume($pdo,$id,$bad,$saved['token'],null,null,$kept)==='no'
+        &&$kept===null&&remembered_row($saved)===$original,'T6 invalid proof');
 remembered_pair();
-remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'])==='no'&&remembered_row($saved)===$original,'T7 other session');
+remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'],null,null,$kept)==='no'
+    &&$kept===null&&remembered_row($saved)===$original,'T7 other session');
+[$id,$proof]=remembered_pair();
+portal_desktop_handoff_approve($pdo,$context,$id);
+remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'],null,null,$kept)==='no'
+    &&$kept===null&&remembered_row($saved)===$original,'approved handoff keeps the saved record');
 [$id,$proof,$pair]=remembered_pair();$prior=session_id();$csrf=portal_csrf_token();
 remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'])==='done'&&session_id()!==$prior
     &&portal_csrf_token()!==$csrf&&portal_desktop_handoff_completed($pdo,$id,$csrf)
     &&portal_desktop_renewal_proof(portal_local_identity())['identity']['expires_at']===$saved['expires_at']
     &&$_SESSION['desktop_remembered']['id']===$saved['id']&&portal_local_identity()['expires_at']<=time()+1800,'T3 rotated session, receipt, original authority');
 $row=remembered_row($saved);
+remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'],null,null,$kept)==='no'
+    &&$kept===null&&remembered_row($saved)===$row,'already signed in keeps the saved record');
 remembered_check($row['expires_at']===$original['expires_at']&&(int)$row['use_count']===1&&$row['last_pairing_id']===$pair
     &&$row['token_hash']===hash('sha256',$saved['token'])&&$row['last_used_at']!==null,'T3 durable usage without rotation');
 for($day=1;$day<=25;$day++){
@@ -101,12 +109,15 @@ for($day=1;$day<=25;$day++){
 $pdo->exec('SET timestamp='.($saved['expires_at']+1));
 [$id,$proof]=remembered_pair();
 $pdo->prepare('UPDATE portal_desktop_handoffs SET expires_at=UTC_TIMESTAMP()+INTERVAL 5 MINUTE WHERE handoff_id=?')->execute([$id]);
-remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'])==='no'&&remembered_ended($saved,'expired'),'T4 one second past deadline');
+remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'],null,null,$kept)==='no'
+    &&$kept===false&&remembered_ended($saved,'expired'),'T4 one second past deadline');
 $pdo->exec('SET timestamp=0');
 $saved=remembered_new();$config['fixture_seat']=bin2hex(random_bytes(32));
 remembered_check(remembered_try($saved)==='no'&&remembered_ended($saved,'seat_mismatch'),'T5 wrong seat ends record');
 $config['fixture_seat']=$seat;
-remembered_check(remembered_try($saved)==='no','T5 right seat cannot revive ended record');
+[$id,$proof]=remembered_pair();
+remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'],null,null,$kept)==='no'
+    &&$kept===false,'T5 right seat cannot revive ended record and reports the ended sign-in');
 $saved=remembered_new();
 $changedBind=static function(string $body,array $headers):array{
     $reply=portal_desktop_transport($body,$headers);
