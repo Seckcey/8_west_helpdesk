@@ -14,7 +14,8 @@ portal_render_desktop_remember_checkbox();
 $box=ob_get_clean();
 words_check(preg_match('/<input[^>]*type="checkbox"[^>]*name="remember"[^>]*value="1"[^>]* checked/',$box)===1
     &&str_contains($box,'Keep Westy signed in on this computer for 30 days')
-    &&str_contains($box,'Westy will open without asking you to sign in. Anyone who can use this Windows account on this computer can then use Westy as you. Untick this if you share this Windows login.'),'T20 checked option and warning');
+    &&str_contains($box,'aria-describedby="remember-warning"')
+    &&str_contains($box,'<p id="remember-warning">Westy will open without asking you to sign in. Anyone who can use this Windows account on this computer can then use Westy as you. Uncheck this if you share this Windows login.</p>'),'T20 checked option and warning');
 foreach([1,2] as $days){
     $_SESSION['desktop_remembered']=['id'=>1,'expires_at'=>time()+$days*86400-10];
     $_SESSION['desktop_remembered_notice']=true;

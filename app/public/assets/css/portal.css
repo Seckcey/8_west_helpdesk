@@ -344,3 +344,10 @@
 .portal-chat-details p{margin:4px 0 0}
 /* Back links draw a chevron (portal_icon back, aria-hidden) at the size of their words, not a typed arrow. */
 .portal-app .backlink svg,.portal-app .portal-device-help>.btn-link svg{width:16px;height:16px}
+
+#desktop-remembered-notice,.portal-remember-option{margin-top:24px;padding:16px 20px;line-height:1.5}
+#desktop-remembered-notice{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px}
+#desktop-remembered-status{overflow-wrap:anywhere}
+#desktop-remembered-notice .btn-link{min-height:44px}
+.portal-remember-option{display:grid;gap:8px;margin-bottom:24px}
+.portal-remember-option label{display:flex;align-items:baseline;gap:8px}

@@ -22,8 +22,8 @@ credentials, and browser cookies are never copied into the native executor.
 ### Staying signed in on Windows
 
 For a direct customer account, **Keep Westy signed in on this computer for 30 days**
-starts checked when the desktop service confirms a Windows seat. Untick it on
-a shared Windows login. Anyone who can use that account on that computer can
+starts checked when the desktop service confirms a Windows seat. Uncheck this
+if you share this Windows login. Anyone who can use that account on that computer can
 use the saved sign-in. Staff using customer access, Macs and older services
 without a seat keep the ordinary handoff.
 
