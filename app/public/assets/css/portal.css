@@ -350,7 +350,7 @@
 #desktop-remembered-status{overflow-wrap:anywhere}
 #desktop-remembered-notice .btn-link{min-height:44px}
 #desktop-handoff p{margin-bottom:16px}
-#desktop-handoff-escape{display:inline-flex;align-items:center;min-height:44px}
+#desktop-handoff-escape{display:inline-flex;align-items:center;min-height:44px;padding-inline-start:0;text-decoration:underline}
 #desktop-handoff [hidden]{display:none!important}
 #desktop-handoff-signin[data-wait]{visibility:hidden;animation:desktop-signin 0s 30s forwards;animation-duration:0s!important}
 @keyframes desktop-signin{to{visibility:visible}}
