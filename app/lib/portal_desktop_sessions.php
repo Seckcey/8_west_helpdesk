@@ -148,6 +148,19 @@ function portal_desktop_attach(PDO $pdo,array $context,string $pair,?callable $b
         unset($_SESSION['desktop_renewal_registered'],$_SESSION['desktop_handoff_completed']);
     }
     if(portal_desktop_renewal_proof($context['identity'])===null)unset($_SESSION['desktop_renewal'],$_SESSION['desktop_renewal_registered']);
+    $record=$_SESSION['desktop_remembered']['id']??null;
+    if(is_int($record)){
+        try{
+            $person=portal_desktop_remembered_person($context);
+            if($person!==null){
+                $pdo->prepare('UPDATE portal_desktop_remembered SET last_pairing_id=? WHERE id=? AND '
+                    .PORTAL_DESKTOP_REMEMBERED_PERSON_SQL." AND state='active' AND expires_at>UTC_TIMESTAMP()")
+                    ->execute([$pair,$record,...$person]);
+            }
+        }catch(Throwable){
+            // Pairing has already succeeded. Saving the new pairing is best effort.
+        }
+    }
     return $state;
 }
 /** Signing out of a Companion window ends its computer connection too, while this session can still name the pairing.

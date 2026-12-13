@@ -7,6 +7,8 @@ require_once __DIR__.'/settings_context.php';
 require_once __DIR__.'/portal_desktop_controls.php';
 require_once __DIR__.'/tenant_branding.php';
 
+const PORTAL_WESTY_COMPUTERS_PATH = '/portal/westy-computers.php';
+
 function portal_direct_customer_browser(array $context): bool
 {
     return !isset($context['identity']['customer_access']) && !portal_companion_page();
@@ -79,6 +81,16 @@ function portal_shell_start(array $context): void
 {
     $remembered = portal_desktop_remembered_line();
     $identity = $context['identity'];
+    $showComputers = false;
+    if (!array_key_exists('customer_access', $identity) && function_exists('db')) {
+        require_once __DIR__.'/portal_desktop_remembered.php';
+        try {
+            $pdo = db();
+            $showComputers = $pdo instanceof PDO && portal_desktop_remembered_installed($pdo);
+        } catch (PDOException) {
+            // The rest of the account menu is independent of saved sign-ins.
+        }
+    }
     // The controller has freshly checked the selected binding and any CSA membership.
     // ID rediscovers/rechecks its own target; this fixed link carries no authority.
     $clientAdmin = portal_client_admin($identity);
@@ -112,6 +124,9 @@ function portal_shell_start(array $context): void
   <div class="portal-account-identity"><strong><?= portal_h($identity['display_name']) ?></strong><?php if ($remembered !== null): ?><span><?= portal_h($remembered) ?></span><?php endif; ?><span><?= portal_h(portal_role_label(portal_customer_role($identity))) ?></span><span>Selected client: <?= portal_h($client) ?></span></div>
   <?php if(isset($identity['customer_access']) && !isset($_SESSION['desktop_companion_session'])): ?><a class="portal-account-action" href="/portal/clients.php" aria-label="Switch client"><strong>Switch client</strong><span>Choose who to use Westy for</span></a><?php endif; ?>
   <a class="portal-account-action" href="https://id.8westit.com/settings.php" aria-label="My settings"><strong>My settings</strong><span>Your preferences · 8 West ID</span></a>
+  <?php if ($showComputers): ?>
+  <a class="portal-account-action" href="<?= portal_h(PORTAL_WESTY_COMPUTERS_PATH) ?>"<?= $path === PORTAL_WESTY_COMPUTERS_PATH ? ' aria-current="page"' : '' ?>><strong>Where Westy is signed in</strong></a>
+  <?php endif; ?>
   <?php if ($clientAdmin): ?>
   <a class="portal-account-action" href="<?= portal_h(safeharbor_settings_panel_url('client_admin')) ?>" aria-label="Client Admin"><strong>Client Admin</strong><span>Client settings · 8 West ID</span></a>
   <a class="portal-account-action" href="https://id.8westit.com/customer-billing.php" aria-label="Plan and billing"><strong>Plan and billing</strong><span>Client billing · 8 West ID</span></a>

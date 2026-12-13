@@ -323,6 +323,7 @@ jobs:
           php app/tests/portal_requester_http_test.php
           php app/tests/portal_companion_signout_http_test.php
           php app/tests/desktop_remembered_http_test.php
+          php app/tests/westy_computers_http_test.php
           php app/tests/csat_http_test.php
           php app/tests/time_entries_mysql_test.php
           php app/tests/time_corrections_mysql_test.php
@@ -330,6 +331,7 @@ jobs:
           php app/tests/coastmark_time_export_mysql_test.php
           php app/tests/desktop_renewal_mysql_test.php
           php app/tests/desktop_remembered_mysql_test.php
+          php app/tests/westy_computers_mysql_test.php
           php app/tests/ticket_auto_close_mysql_test.php
           php app/tests/service_goal_policy_mysql_test.php
           php app/tests/business_reports_mysql_test.php

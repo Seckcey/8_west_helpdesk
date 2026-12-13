@@ -46,6 +46,7 @@ function portal_desktop_transport(string $body,array $headers):array
     $action=$request['action'];
     if(!in_array($action,['preview','bind','sign_out'],true))throw new RuntimeException('Unexpected request');
     file_put_contents(__DIR__.'/../actions',$action."\n",FILE_APPEND);
+    if($action==='sign_out'&&cfg('fixture_sign_out_status')===503)return ['status'=>503,'body'=>'{"ok":false}'];
     $result=['session_id'=>$request['input']['session_id'],'expires_at'=>time()+1800,'state'=>$action==='sign_out'?'revoked':'paired'];
     if($action==='preview')$result['device_name']=cfg('fixture_label');
     $seat=cfg('fixture_seat');
