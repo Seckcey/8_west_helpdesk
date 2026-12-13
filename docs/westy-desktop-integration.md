@@ -47,8 +47,10 @@ Each restore requires the cookie, a fresh pending handoff in the same session,
 its fragment proof and CSRF token, current identity and binding checks, and
 matching seats at both preview and bind. The session and CSRF token change on
 success. The lease lasts at most 30 minutes and never extends the current
-pairing's deadline. A temporary failure keeps browser approval available. Westy retries
-temporary failures every 15 seconds for up to four minutes. An unrecognized
+pairing's deadline. Westy checks for up to 15 minutes, retrying temporary failures every
+15 seconds and the hourly limit every 60 seconds. After 20 seconds, choose
+**Sign in with your browser instead** to switch to browser approval. If the
+script does not run, the browser button appears after 30 seconds. An unrecognized
 service refusal, including a service authentication error, preserves the record.
 
 The chat identifies the restored account. **Sign out of this computer** ends
@@ -158,7 +160,9 @@ available and preserves the saved record.
 
 Run `app/cron/desktop_sessions_prune.php` every minute as the application user to
 erase expired handoff identities and private session bindings. Handoffs expire
-after five minutes; consumed identity JSON is erased immediately. The native web
+after five minutes by default. For a pending handoff with valid proof and an
+active saved sign-in, each retryable response keeps at least five minutes
+available, capped at 25 minutes from creation. Consumed identity JSON is erased immediately. The native web
 session is rotated before use and passes the current revocation and customer
 binding checks. A valid cached login alone cannot bypass those checks.
 
