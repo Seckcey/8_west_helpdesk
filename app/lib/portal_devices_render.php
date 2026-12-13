@@ -3,7 +3,26 @@ declare(strict_types=1);
 require_once __DIR__ . '/portal_render.php';
 require_once __DIR__ . '/portal_devices.php';
 
-function portal_render_devices(array $context, ?array $devices, array $enrollments, ?string $error = null, ?array $download = null, ?string $notice = null, ?array $protection = null, ?array $employee = null, ?array $choices = null, int $after = 0): void
+function portal_render_frontera_launch(array $launch, string $csrf, string $version): void
+{
+    portal_page_start('Remote connection', 'portal-devices-page');
+    ?>
+<main class="portal-devices portal-device-help">
+ <section class="portal-device-setup portal-device-details" data-frontera-handle="<?= portal_h($launch['handle']) ?>"
+     data-frontera-csrf="<?= portal_h($csrf) ?>" aria-labelledby="remote-connection-heading">
+  <h1 id="remote-connection-heading"><?= portal_h($launch['label']) ?></h1>
+  <p data-frontera-status role="status" aria-atomic="true">Preparing the connection.</p>
+  <noscript><p>Enable JavaScript to connect to this computer.</p></noscript>
+  <button type="button" class="btn-ghost" data-frontera-stop hidden>Cancel connection</button>
+  <a class="btn-link" href="/portal/devices.php">Your devices</a>
+ </section>
+</main>
+<script type="module" src="/assets/js/portal-frontera.js?v=<?= portal_h($version) ?>"></script>
+    <?php
+    portal_page_end();
+}
+
+function portal_render_devices(array $context, ?array $devices, array $enrollments, ?string $error = null, ?array $download = null, ?string $notice = null, ?array $protection = null, ?array $employee = null, ?array $choices = null, int $after = 0, ?array $wfh = null): void
 {
     $manage = portal_devices_can_manage($context);
     // Protection requests are for the customer's own owner/admin only, never delegated access.
@@ -57,6 +76,48 @@ function portal_render_devices(array $context, ?array $devices, array $enrollmen
    <?php if (($devices['next_after'] ?? null) !== null): ?><a href="/portal/devices.php?after=<?= (int)$devices['next_after'] ?>" class="btn-link">Next computers <?= portal_icon('arrow') ?></a><?php endif; ?>
   </div><?php endif; ?>
   <p class="portal-hint">A connected computer is available for support. Antivirus protection and any paid add-ons have their own status.</p>
+  <?php if ($wfh !== null): ?>
+  <section class="portal-device-setup" aria-labelledby="work-from-home-heading">
+   <h2 id="work-from-home-heading">Work from home</h2>
+   <?php if (array_key_exists('check', $wfh)): ?>
+   <h3>Access check</h3>
+   <?php if ($wfh['check'] === null): ?>
+   <p class="portal-device-notice" role="alert">We couldn’t verify that the selected computer is assigned to you and online.</p>
+   <?php else: ?>
+   <p class="portal-device-notice is-success" role="status"><strong><?= portal_h($wfh['check']) ?></strong> is currently assigned to you and online.</p>
+   <?php endif; ?>
+   <p class="portal-hint">No remote session was started by this check.</p>
+   <p><a class="btn-link" href="/portal/devices.php">Refresh assigned computers</a></p>
+   <?php else: ?>
+   <h3>Assigned computers</h3>
+   <?php if ($wfh['choices'] === null): ?>
+   <p>We couldn’t check your assigned computers. Try Refresh status.</p>
+   <?php elseif ($wfh['choices'] === []): ?>
+   <p>No assigned computers are available right now.</p>
+   <?php else: ?>
+   <p class="portal-hint">Only online computers appear here.</p>
+   <ul class="portal-device-details">
+    <?php foreach ($wfh['choices'] as $index => $item): ?>
+    <li><span id="assigned-computer-<?= $index ?>"><?= portal_h($item['label']) ?></span>
+     <?php if ($item['choice'] !== null): ?>
+     <?php $connect = ($wfh['connect'] ?? false) === true; ?>
+     <form method="post" action="<?= $connect ? PORTAL_FRONTERA_WFH_SESSION_PATH : '/portal/devices.php' ?>">
+      <input type="hidden" name="csrf" value="<?= portal_h(portal_csrf_token()) ?>">
+      <input type="hidden" name="action" value="<?= $connect ? 'wfh_connect' : 'wfh_check' ?>">
+      <input type="hidden" name="choice" value="<?= portal_h($item['choice']) ?>">
+      <button type="submit" class="btn-link" aria-describedby="assigned-computer-<?= $index ?>"><?= $connect ? 'Connect' : 'Check access' ?></button>
+     </form>
+     <?php else: ?>
+     <p class="portal-hint">More than one assigned computer uses this name. Contact support for help.</p>
+     <?php endif; ?>
+    </li>
+    <?php endforeach; ?>
+   </ul>
+   <?php endif; ?>
+   <?php endif; ?>
+   <p class="portal-hint">For help with an assignment, <a href="/portal/new.php">contact support</a>.</p>
+  </section>
+  <?php endif; ?>
  </section><aside>
   <?php if (!$addFirst) portal_render_add_computer($context, $manage, null); ?>
   <?php if ($manage && $enrollments !== []): ?><section class="portal-device-links" aria-labelledby="setup-links-heading"><h2 id="setup-links-heading">Setup links you created</h2><p class="portal-hint">Each link adds one computer. Revoking a link does not remove a computer that is already added.</p>

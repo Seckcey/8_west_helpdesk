@@ -293,6 +293,8 @@ foreach(['lib','config','public/portal','public/assets/js','public/assets/css','
 $pcSource=realpath(__DIR__.'/../lib');
 foreach(new RecursiveIteratorIterator(new RecursiveDirectoryIterator($pcSource,FilesystemIterator::SKIP_DOTS),RecursiveIteratorIterator::SELF_FIRST) as $pcFile){$pcPath=$pcRuntime.'/lib/'.substr($pcFile->getPathname(),strlen($pcSource)+1);$pcFile->isDir()?mkdir($pcPath,0700,true):copy($pcFile->getPathname(),$pcPath);}
 copy(__DIR__.'/../public/portal/devices.php',$pcRuntime.'/public/portal/devices.php');
+copy(__DIR__.'/../public/portal/frontera.php',$pcRuntime.'/public/portal/frontera.php');
+copy(__DIR__.'/../public/assets/js/portal-frontera.js',$pcRuntime.'/public/assets/js/portal-frontera.js');
 // The real page head and footer hash these canonical assets (portal_asset_version), so the disposable runtime carries
 // exact copies of the real files: no placeholder or hash stub. The finally below removes them with the runtime.
 foreach(['app.css','portal.css','portal-devices.css','portal-workspace.css'] as $pcAsset){
@@ -305,20 +307,63 @@ foreach(['portal-desktop.js','portal-computer-time.js','portal-westy.js'] as $pc
     if(!is_file($pcFrom)||!copy($pcFrom,$pcTo)||hash_file('sha256',$pcTo)!==hash_file('sha256',$pcFrom))throw new RuntimeException('Canonical portal asset unavailable: '.$pcAsset);
     $pcFooter[$pcAsset]='<script src="/assets/js/'.$pcAsset.'?v='.substr((string)hash_file('sha256',$pcTo),0,20).'" defer></script>';
 }
-file_put_contents($pcRuntime.'/config/config.php','<?php return '.var_export(['app_env'=>'dev','force_https'=>false,
+file_put_contents($pcRuntime.'/config/config.php','<?php $fixture = '.var_export(['app_env'=>'dev','force_https'=>false,
     'db'=>['host'=>$host,'port'=>(int)$port,'user'=>$user,'pass'=>$pass,'name'=>$database,'charset'=>'utf8mb4'],
     'portal'=>['enabled'=>true,'issuer'=>'https://id.example.test','client_id'=>'fixture','client_secret'=>str_repeat('x',48),'redirect_uri'=>'https://example.test/portal/callback.php','cookie_secure'=>false,'revocation_cache_dir'=>$pcRuntime.'/cache'],
-    'portal_devices'=>['enabled'=>true,'endpoint'=>PORTAL_DEVICES_ENDPOINT,'secret'=>str_repeat('e',64)]],true).';');
+    'portal_devices'=>['enabled'=>true,'endpoint'=>PORTAL_DEVICES_ENDPOINT,'secret'=>str_repeat('e',64)]],true).';' . <<<'PHP'
+
+    $marker = dirname(__DIR__) . '/frontera-preview.enabled';
+    clearstatcache(true, $marker);
+    $fixture['portal_devices']['wfh_preview_enabled'] = is_file($marker);
+    $fixture['portal_devices']['wfh_sessions_enabled'] = is_file(dirname(__DIR__) . '/frontera-sessions.enabled');
+    return $fixture;
+    PHP);
 $pcLib=file_get_contents($pcRuntime.'/lib/portal_devices.php');
 $pcStart=strpos($pcLib,'function portal_devices_transport(');$pcEnd=strpos($pcLib,'function portal_devices_request(');
 if($pcStart===false||$pcEnd===false||$pcEnd<$pcStart)throw new RuntimeException('Device transport seam unavailable');
 $pcStub=<<<'PHP'
 function portal_devices_transport(string $endpoint, string $body, array $headers): array
 {
-    file_put_contents(dirname(__DIR__).'/mp-requests.log', $body."\n", FILE_APPEND | LOCK_EX);
-    $reply = json_decode((string)file_get_contents(dirname(__DIR__).'/mp-replies.json'), true)[json_decode($body, true)['action'] ?? ''] ?? null;
+    $request = json_decode($body, true);
+    $observed = $request;
+    $sessionAction = in_array($request['action'], PORTAL_FRONTERA_WFH_SESSION_ACTIONS, true);
+    if (($request['action'] === 'wfh_check' || $sessionAction) && is_string($request['input']['reference'] ?? null)) {
+        $observed['input']['reference'] = hash('sha256', $request['input']['reference']);
+    }
+    if ($sessionAction) {
+        if (is_string($request['input']['attempt'] ?? null)) {
+            $observed['input']['attempt'] = hash('sha256', $request['input']['attempt']);
+        }
+        preg_match('/\AX-Portal-Timestamp: ([0-9]+)\z/', $headers[1] ?? '', $timestamp);
+        preg_match('/\AX-Portal-Nonce: ([a-f0-9]{32})\z/', $headers[2] ?? '', $nonce);
+        $preimage = PORTAL_DEVICES_CONTEXT . "\nPOST\n/api/svc/customer_portal.php\n" . ($timestamp[1] ?? '') . "\n"
+            . ($nonce[1] ?? '') . "\n" . hash('sha256', $body);
+        $signature = 'X-Portal-Signature: ' . hash_hmac('sha256', $preimage, portal_devices_config()['secret']);
+        if ($endpoint !== PORTAL_DEVICES_ENDPOINT || ($headers[3] ?? '') !== $signature) {
+            throw new PortalDevicesException('service_unavailable');
+        }
+    }
+    file_put_contents(dirname(__DIR__).'/mp-requests.log', json_encode($observed, JSON_THROW_ON_ERROR)."\n", FILE_APPEND | LOCK_EX);
+    $reply = json_decode((string)file_get_contents(dirname(__DIR__).'/mp-replies.json'), true)[$request['action'] ?? ''] ?? null;
     if (!is_array($reply)) throw new PortalDevicesException('service_unavailable');
-    return ['status'=>$reply['status'], 'body'=>json_encode($reply['status'] === 200
+    if ((in_array($request['action'], ['wfh_devices', 'wfh_check'], true) || $sessionAction)
+        && ($reply['revoke_identity'] ?? false) === true) {
+        $now = time();
+        $cache = new EightWest\Id\FileRevocationCache(dirname(__DIR__).'/cache');
+        $cache->save("https://id.example.test/oauth/revocations.php\0fixture", [
+            'fetched_at' => $now, 'generated_at' => $now, 'count' => 1, 'authorization_count' => 0,
+            'revoked' => [$request['scope']['subject'] => 'account_disabled'], 'authorizations' => [],
+        ]);
+        if (($reply['login_retry'] ?? false) === true) {
+            // The authenticated checks already cleared any incoming retry cookie.
+            $_COOKIE[PORTAL_LOGIN_GUARD_COOKIE] = '1';
+        }
+    }
+    if (($request['action'] === 'wfh_check' || $sessionAction) && is_int($reply['disable_binding'] ?? null)) {
+        db()->prepare("UPDATE customer_portal_bindings SET status='disabled' WHERE id=?")
+            ->execute([$reply['disable_binding']]);
+    }
+    return ['status'=>$reply['status'], 'body'=>$reply['raw_body'] ?? json_encode($reply['status'] === 200
         ? ['contract'=>PORTAL_DEVICES_CONTEXT, 'ok'=>true, 'result'=>$reply['result']] : ['ok'=>false, 'reason'=>$reply['reason']])];
 }
 
@@ -329,10 +374,11 @@ $pcFeed=static fn()=>$pcCache->save("https://id.example.test/oauth/revocations.p
     'authorizations'=>[$a['identity']['subject']=>$a['identity']['session_version'],$b['identity']['subject']=>$b['identity']['session_version']]]);
 $pcId=bin2hex(random_bytes(16));$pcCsrf=str_repeat('c',64);$pcSessionFile=$pcRuntime.'/sessions/sess_'.$pcId;
 // Reads, or replaces then reads, the real session file with PHP's own codec; this process's session is restored.
-$pcSession=static function(?array $data=null)use($pcSessionFile):array{
+$pcSession=static function(?array $data=null,?string $sessionFile=null)use($pcSessionFile):array{
+    $sessionFile ??= $pcSessionFile;
     $saved=$_SESSION;
-    if($data!==null){$_SESSION=$data;file_put_contents($pcSessionFile,(string)session_encode());}
-    $_SESSION=[];session_decode((string)file_get_contents($pcSessionFile));$read=$_SESSION;$_SESSION=$saved;return $read;
+    if($data!==null){$_SESSION=$data;file_put_contents($sessionFile,(string)session_encode());}
+    $_SESSION=[];session_decode((string)file_get_contents($sessionFile));$read=$_SESSION;$_SESSION=$saved;return $read;
 };
 $pcSession([PORTAL_SESSION_KEY=>$a['identity'],PORTAL_CSRF_KEY=>$pcCsrf]);
 $pcDevices=['items'=>[['reference'=>'1:'.str_repeat('a',64),'label'=>'Front desk computer','platform'=>'Windows 11','connection'=>'reporting','connection_label'=>'Connected and reporting',
@@ -351,14 +397,16 @@ $pcSocket=stream_socket_server('tcp://127.0.0.1:0',$pcErrno,$pcErrstr);$pcAddres
 // assets, no PHP warning, notice, deprecation or fatal in the raw or HTML-normalized page, and nothing unexpected in this
 // request's own server-log segment. A closing </html> alone proves nothing: a failed footer is followed by an appended
 // error page that has one.
-$pcFetch=static function(?array $form=null,array $query=[])use($pcAddress,$pcId,$pcFeed,$pcRuntime,$pcFooter):array{
+$pcFetch=static function(?array $form=null,array $query=[],?string $sessionId=null)use($pcAddress,$pcId,$pcFeed,$pcRuntime,$pcFooter):array{
     $pcFeed();
     $log=$pcRuntime.'/http.log';clearstatcache(true,$log);$offset=is_file($log)?(int)filesize($log):0;
     $requestPath='/portal/devices.php'.($query===[]?'':'?'.http_build_query($query));
     $c=curl_init('http://'.$pcAddress.$requestPath);
-    curl_setopt_array($c,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>10,CURLOPT_FOLLOWLOCATION=>false,CURLOPT_HTTPHEADER=>['Cookie: safeharbor_portal='.$pcId]]);
+    curl_setopt_array($c,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>10,CURLOPT_FOLLOWLOCATION=>false,CURLOPT_HTTPHEADER=>['Cookie: safeharbor_portal='.($sessionId ?? $pcId)]]);
     if($form!==null){curl_setopt($c,CURLOPT_POST,true);curl_setopt($c,CURLOPT_POSTFIELDS,http_build_query($form));}
-    $html=(string)curl_exec($c);$status=(int)curl_getinfo($c,CURLINFO_RESPONSE_CODE);$failure=curl_error($c);curl_close($c);
+    $html=(string)curl_exec($c);$status=(int)curl_getinfo($c,CURLINFO_RESPONSE_CODE);$failure=curl_error($c);
+    $redirect = (string)curl_getinfo($c, CURLINFO_REDIRECT_URL);
+    curl_close($c);
     // The built-in server logs each request's completion line; wait for it so the segment covers this whole request.
     $done='~\['.$status.'\]: '.($form===null?'GET':'POST').' '.preg_quote($requestPath,'~').'$~m';
     for($n=0;$n<100;$n++){clearstatcache(true,$log);$segment=(string)file_get_contents($log,false,null,$offset);if(preg_match($done,$segment)===1)break;usleep(20000);}
@@ -375,7 +423,14 @@ $pcFetch=static function(?array $form=null,array $query=[])use($pcAddress,$pcId,
     if(preg_match($done,$segment)!==1)$problems[]='no completion line for this request in the server log';
     if(preg_match('/\bPHP (?:Warning|Notice|Deprecated|Fatal error|Parse error|Recoverable fatal error)\b/',$segment)===1)$problems[]='a PHP diagnostic in the server log';
     if(str_contains($segment,'[safeharbor-portal-devices] request_failed'))$problems[]='a controller request_failed in the server log';
-    return ['status'=>$status,'html'=>$html,'text'=>$text,'log'=>$segment,'problems'=>$problems];
+    $login = match (true) {
+        $status === 302 && str_starts_with($redirect, 'https://id.example.test/oauth/authorize.php?') => 'redirect to fixture login',
+        $status === 200 && str_contains($html, 'id="portal-sign-in-heading"') && str_contains($html, 'Please sign in again.') => 'local sign-in',
+        $status === 503 && str_contains($html, '8 West ID sign-in is temporarily unavailable.')
+            && str_contains($segment, '[safeharbor-portal] login_failed type=') => 'login-failed',
+        default => 'other',
+    };
+    return ['status'=>$status,'html'=>$html,'text'=>$text,'log'=>$segment,'problems'=>$problems,'login'=>$login];
 };
 // The first cause, not the last bytes: the earliest PHP diagnostic or request failure in this request's log, else in the
 // page, with the page start, the page around that cause and the request's log segment.
@@ -407,7 +462,9 @@ $pcHttp=static function(?array $form=null,array $query=[])use($pcFetch,$pcDiagno
     check($r['problems']===[],'the actual devices.php controller renders one complete page with its real footer and no PHP diagnostic or request failure');
     return [$r['status'],$r['html']];
 };
-$pcProcess=proc_open([PHP_BINARY,'-d','session.save_path='.$pcRuntime.'/sessions','-S',$pcAddress,'-t',$pcRuntime.'/public'],
+// The disposable server runs the real auth flow with both outbound ID HTTP transports blocked.
+$pcProcess=proc_open([PHP_BINARY,'-d','session.save_path='.$pcRuntime.'/sessions',
+    '-d','disable_functions=curl_init','-d','allow_url_fopen=0','-S',$pcAddress,'-t',$pcRuntime.'/public'],
     [0=>['file','/dev/null','r'],1=>['file',$pcRuntime.'/http.log','a'],2=>['file',$pcRuntime.'/http.log','a']],$pcPipes);
 if(!is_resource($pcProcess))throw new RuntimeException('HTTP server unavailable');
 try{
@@ -500,6 +557,172 @@ try{
     [,$html]=$pcHttp(['csrf'=>$pcCsrf,'action'=>'protection_request']+array_replace($pcForm,['request_key'=>str_repeat('3',32),'computer'=>'same_computer','same_as_device_reference'=>'2:'.str_repeat('b',64)]));
     check(str_contains($html,portal_devices_error('beneficiary_changed'))&&!str_contains($html,'beneficiary_changed'),'the controller shows the neutral refusal without its code');
     check(array_values(array_unique(array_column($pcPosts(),'action')))===['protection_request','employee_protection_choices','employee_protection_request','employee_protection_status'],'the controller sent no install, enrollment or order action');
+
+    [,$disabledWfh] = $pcHttp();
+    check(!str_contains($disabledWfh, 'work-from-home-heading') && !in_array('wfh_devices', array_column($pcSent(), 'action'), true),
+        'With the preview disabled the real page and its ordinary device calls contain no WFH activity');
+    if (file_put_contents($pcRuntime . '/frontera-preview.enabled', "1\n") === false) {
+        throw new RuntimeException('Could not enable the disposable WFH preview');
+    }
+    $wfhRef = str_repeat('8e', 32);
+    $wfhRow = ['status' => 200, 'result' => ['items' => [['reference' => $wfhRef, 'label' => 'Assigned upstairs computer']]]];
+    $pcReply($pcReplies + ['wfh_devices' => $wfhRow]);
+    $beforeWfh = count($pcSent());
+    [,$assignedWfh] = $pcHttp();
+    $wfhCalls = array_slice($pcSent(), $beforeWfh);
+    $wfhObserved = [
+        'actions' => array_column($wfhCalls, 'action'),
+        'scope_matches' => ($wfhCalls[2] ?? null) === ['action' => 'wfh_devices', 'scope' => $scope, 'input' => []],
+        'label_visible' => str_contains($assignedWfh, 'Assigned upstairs computer'),
+        'reference_private' => !str_contains($assignedWfh, $wfhRef) && !str_contains(serialize($pcSession()), $wfhRef),
+    ];
+    check($wfhObserved === ['actions' => ['devices', 'enrollments', 'wfh_devices'], 'scope_matches' => true,
+        'label_visible' => true, 'reference_private' => true],
+        'The opted-in page signs one WFH read and renders the name without retaining its reference ' . json_encode($wfhObserved, JSON_THROW_ON_ERROR));
+    $beforeWfh = count($pcSent());
+    $watchWfh = $pcFetch(null, ['watch' => '1']);
+    $watchAnswer = json_decode($watchWfh['html'], true, 10, JSON_THROW_ON_ERROR);
+    [,$postWfh] = $pcHttp(['csrf' => $pcCsrf, 'action' => 'wfh_devices']);
+    check($watchWfh['status'] === 200 && is_array($watchAnswer)
+        && portal_devices_keys($watchAnswer, ['ok', 'computers', 'complete'])
+        && $watchAnswer['ok'] === true && $watchAnswer['complete'] === true
+        && array_column($watchAnswer['computers'], 'label') === ['Front desk computer', 'Warehouse laptop']
+        && !str_contains($postWfh, 'work-from-home-heading')
+        && array_column(array_slice($pcSent(), $beforeWfh), 'action') === ['devices', 'devices', 'enrollments'],
+        'The setup watcher and browser POST do not start a WFH lookup');
+
+    $checkReply = ['status' => 200, 'result' => ['state' => 'eligible', 'label' => 'Assigned upstairs computer']];
+    $checkFixtures = $pcReplies + ['wfh_devices' => $wfhRow, 'wfh_check' => $checkReply];
+    $pcReply($checkFixtures);
+    $checkForm = static function (string $page) use ($pcCsrf): array {
+        if (preg_match('/name="choice" value="([0-9a-f]{32})"/', $page, $m) !== 1
+            || !str_contains($page, 'name="action" value="wfh_check"')) {
+            throw new RuntimeException('The devices controller did not offer one-use WFH check controls');
+        }
+        return ['csrf' => $pcCsrf, 'action' => 'wfh_check', 'choice' => $m[1]];
+    };
+    $form = $checkForm($assignedWfh);
+    $unverified = 'We couldn’t verify that the selected computer is assigned to you and online.';
+    $verified = 'is currently assigned to you and online.';
+    $beforeWfh = count($pcSent());
+    $forgedWfh = $pcFetch(array_replace($form, ['csrf' => str_repeat('0', 64)]));
+    check($forgedWfh['status'] === 403 && $forgedWfh['problems'] === ['HTTP 403']
+        && str_contains($forgedWfh['html'], $unverified) && !str_contains($forgedWfh['html'], $wfhRef)
+        && array_column(array_slice($pcSent(), $beforeWfh), 'action') === ['devices', 'enrollments'],
+        'The actual controller rejects a forged CSRF before a WFH refresh or eligibility check');
+
+    $beforeWfh = count($pcSent());
+    [,$checkedWfh] = $pcHttp($form);
+    $wfhCalls = array_slice($pcSent(), $beforeWfh);
+    check(array_column($wfhCalls, 'action') === ['wfh_devices', 'wfh_check', 'devices', 'enrollments']
+        && $wfhCalls[0] === ['action' => 'wfh_devices', 'scope' => $scope, 'input' => []]
+        && $wfhCalls[1] === ['action' => 'wfh_check', 'scope' => $scope, 'input' => ['reference' => hash('sha256', $wfhRef)]]
+        && str_contains($checkedWfh, '<strong>Assigned upstairs computer</strong> ' . $verified)
+        && str_contains($checkedWfh, 'No remote session was started by this check.')
+        && !str_contains($checkedWfh, $wfhRef) && !str_contains(serialize($pcSession()), $wfhRef)
+        && !str_contains((string)file_get_contents($pcRuntime.'/mp-requests.log'), $wfhRef),
+        'The actual controller refreshes and checks the selected assignment once without disclosing its reference');
+
+    $beforeWfh = count($pcSent());
+    [,$replayedWfh] = $pcHttp($form);
+    check(str_contains($replayedWfh, $unverified) && !str_contains($replayedWfh, $verified) && !str_contains($replayedWfh, $wfhRef)
+        && array_column(array_slice($pcSent(), $beforeWfh), 'action') === ['devices', 'enrollments'],
+        'Replaying the successful form sends no WFH refresh or eligibility check');
+
+    $bindingPrincipal = $b['identity'];
+    $bindingSession = bin2hex(random_bytes(16));
+    $bindingSessionFile = $pcRuntime . '/sessions/sess_' . $bindingSession;
+    $pcSession([PORTAL_SESSION_KEY => $bindingPrincipal, PORTAL_CSRF_KEY => $pcCsrf], $bindingSessionFile);
+    $bindingWfhPage = $pcFetch(sessionId: $bindingSession);
+    check($bindingWfhPage['problems'] === []
+        && $pcLast() === ['action' => 'wfh_devices', 'scope' => portal_devices_scope($pdo, $b), 'input' => []],
+        'The alternate session receives the WFH choice under its own active customer binding');
+    $bindingForm = $checkForm($bindingWfhPage['html']);
+    $changeBinding = static fn(string $status, string $reason): array => portal_transition_binding(
+        $pdo, $bindingPrincipal['binding_id'], $bindingPrincipal['identity_tenant_slug'],
+        $bindingPrincipal['tenant_id'], $bindingPrincipal['client_id'],
+        (int)$b['binding']['last_changed_by_user_id'], $status, $reason,
+    );
+    $beforeWfh = count($pcSent());
+    try {
+        $changeBinding('disabled', 'Synthetic binding disabled between the WFH page and its form submission.');
+        $disabledBindingWfh = $pcFetch($bindingForm, sessionId: $bindingSession);
+    } finally {
+        $changeBinding('active', 'Synthetic binding restored after the WFH form check.');
+    }
+    clearstatcache(true, $bindingSessionFile);
+    $mainSession = $pcSession();
+    check($disabledBindingWfh['status'] === 200 && str_contains($disabledBindingWfh['html'], 'id="portal-sign-in-heading"')
+        && count($pcSent()) === $beforeWfh && !is_file($bindingSessionFile)
+        && !str_contains($disabledBindingWfh['html'], $wfhRef) && !str_contains($disabledBindingWfh['html'], 'work-from-home-heading')
+        && !str_contains($disabledBindingWfh['html'], 'Assigned upstairs computer')
+        && ($mainSession[PORTAL_SESSION_KEY] ?? null) === $a['identity'] && ($mainSession[PORTAL_CSRF_KEY] ?? null) === $pcCsrf,
+        'Disabling a customer binding after GET refuses the actual POST before any device service call and preserves the main session');
+
+    foreach ([
+        'binding loss' => ['disable_binding' => $a['identity']['binding_id']],
+        'revoked sign-in' => ['revoke_identity' => true],
+    ] as $case => $interruption) {
+        $fixtureSession = bin2hex(random_bytes(16));
+        $fixtureFile = $pcRuntime . '/sessions/sess_' . $fixtureSession;
+        $pcSession([PORTAL_SESSION_KEY => $a['identity'], PORTAL_CSRF_KEY => $pcCsrf], $fixtureFile);
+        $pcReply($checkFixtures);
+        $freshPage = $pcFetch(sessionId: $fixtureSession);
+        check($freshPage['problems'] === [], 'The isolated sign-in shows an eligible WFH choice before ' . $case);
+        $pcReply(array_replace($checkFixtures, ['wfh_check' => $checkReply + $interruption]));
+        $beforeWfh = count($pcSent());
+        try {
+            $interruptedWfh = $pcFetch($checkForm($freshPage['html']), sessionId: $fixtureSession);
+        } finally {
+            if (isset($interruption['disable_binding'])) {
+                $pdo->prepare("UPDATE customer_portal_bindings SET status='active' WHERE id=?")->execute([$interruption['disable_binding']]);
+            }
+        }
+        clearstatcache(true, $fixtureFile);
+        $actions = array_column(array_slice($pcSent(), $beforeWfh), 'action');
+        $wfhActions = array_values(array_intersect($actions, ['wfh_devices', 'wfh_check']));
+        check($wfhActions === ['wfh_devices', 'wfh_check'] && $interruptedWfh['login'] === 'local sign-in'
+            && !is_file($fixtureFile) && !str_contains($interruptedWfh['html'], $wfhRef)
+            && !str_contains($interruptedWfh['html'], 'Assigned upstairs computer')
+            && !str_contains($interruptedWfh['html'], 'work-from-home-heading')
+            && !str_contains($interruptedWfh['html'], 'Front desk computer'),
+            'The actual controller suppresses the positive reply and closes the former session after ' . $case . ' during a check');
+    }
+    $pcReply($pcReplies);
+    [,$unavailableWfh] = $pcHttp();
+    check(str_contains($unavailableWfh, 'We couldn’t check your assigned computers')
+        && str_contains($unavailableWfh, 'Front desk computer') && str_contains($unavailableWfh, 'Warehouse laptop')
+        && str_contains($unavailableWfh, '/portal/new.php') && !str_contains($unavailableWfh, 'Assigned upstairs computer'),
+        'The actual page retains ordinary computer support when the optional lookup fails');
+    foreach ([
+        ['ordinary GET', $a['identity'], false, 503, 'login-failed'],
+        ['login retry', $b['identity'], true, 200, 'local sign-in'],
+    ] as [$case, $fixturePrincipal, $forceRetry, $expectedStatus, $expectedLogin]) {
+        $fixtureSession = bin2hex(random_bytes(16));
+        $fixtureFile = $pcRuntime . '/sessions/sess_' . $fixtureSession;
+        $pcSession([PORTAL_SESSION_KEY => $fixturePrincipal, PORTAL_CSRF_KEY => $pcCsrf], $fixtureFile);
+        $pcReply($pcReplies + ['wfh_devices' => $wfhRow + ['revoke_identity' => true, 'login_retry' => $forceRetry]]);
+        $beforeWfh = count($pcSent());
+        $revokedWfh = $pcFetch(sessionId: $fixtureSession);
+        clearstatcache(true, $fixtureFile);
+        $wfhCacheAfter = $pcCache->load("https://id.example.test/oauth/revocations.php\0fixture");
+        $wfhRevocationObserved = [
+            'status' => $revokedWfh['status'],
+            'login' => $revokedWfh['login'],
+            'actions' => array_column(array_slice($pcSent(), $beforeWfh), 'action'),
+            'revocation_cached' => ($wfhCacheAfter['revoked'][$fixturePrincipal['subject']] ?? null) === 'account_disabled',
+            'session_destroyed' => !is_file($fixtureFile),
+            'assignment_disclosed' => str_contains($revokedWfh['html'], 'Assigned upstairs computer')
+                || str_contains($revokedWfh['html'], 'work-from-home-heading'),
+            'inventory_disclosed' => str_contains($revokedWfh['html'], 'Front desk computer'),
+        ];
+        check($wfhRevocationObserved === ['status' => $expectedStatus, 'login' => $expectedLogin,
+            'actions' => ['devices', 'enrollments', 'wfh_devices'], 'revocation_cached' => true, 'session_destroyed' => true,
+            'assignment_disclosed' => false, 'inventory_disclosed' => false],
+            'Revocation during WFH prevents disclosure for ' . $case . ' ' . json_encode($wfhRevocationObserved, JSON_THROW_ON_ERROR));
+        echo 'WFH ' . $case . ' HTTP ' . $revokedWfh['status'] . ' ' . $revokedWfh['login'] . "\n";
+    }
+    require __DIR__ . '/portal_frontera_sessions_cases.php';
 }finally{
     proc_terminate($pcProcess);proc_close($pcProcess);
     foreach(new RecursiveIteratorIterator(new RecursiveDirectoryIterator($pcRuntime,FilesystemIterator::SKIP_DOTS),RecursiveIteratorIterator::CHILD_FIRST) as $pcFile)$pcFile->isDir()?rmdir($pcFile->getPathname()):unlink($pcFile->getPathname());

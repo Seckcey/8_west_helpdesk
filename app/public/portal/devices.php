@@ -19,6 +19,8 @@ $watchAnswer = static function (int $status, array $answer): void {
 };
 try {
     $context = portal_authenticated_context(db());
+    $wfhContext = portal_frontera_wfh_choice_context($context);
+    portal_frontera_wfh_clear_stale_choices($wfhContext, time());
     if ($watch) {
         if ($context === null) { $watchAnswer(401, ['ok' => false]); exit; }
         if (!portal_devices_can_manage($context)) { $watchAnswer(403, ['ok' => false]); exit; }
@@ -29,12 +31,15 @@ try {
         }
         // Same rule as the page: nothing leaves after a revocation or binding change during the read.
         $fresh = portal_authenticated_context(db());
+        portal_frontera_wfh_clear_stale_choices(portal_frontera_wfh_choice_context($fresh), time());
         if ($fresh === null || $fresh['identity'] !== $context['identity']) { $watchAnswer(401, ['ok' => false]); exit; }
         $watchAnswer(200, ['ok' => true] + $all);
         exit;
     }
     if ($context === null) { portal_require_sign_in(); exit; }
     $error = null; $download = null; $notice = null; $devices = null; $enrollments = []; $choices = null;
+    $wfh = null;
+    $wfhSignIn = false;
     // One Family and one employee protection request per session: each keeps its original key and inputs for an
     // explicit same-facts retry or status check. They belong to this exact principal. A GET only shows earlier answers.
     $principal = [$context['identity']['subject'], $context['identity']['session_version'], $context['identity']['binding_id']];
@@ -44,7 +49,15 @@ try {
     $protection = $_SESSION['portal_protection_request'] ?? null;
     $employee = $_SESSION['portal_employee_protection_request'] ?? null;
     try {
-        if ($method === 'POST') {
+        if ($method === 'POST' && ($_POST['action'] ?? null) === 'wfh_check' && $wfhContext !== null) {
+            $wfh = ['check' => null];
+            try {
+                $wfh['check'] = portal_frontera_wfh_submit(db(), $context, $_POST);
+            } catch (Throwable $failure) {
+                $wfhSignIn = $failure instanceof PortalDevicesException && $failure->reason === 'sign_in' && $failure->status === 401;
+                if ($failure instanceof PortalDevicesException && $failure->status === 403) http_response_code(403);
+            }
+        } elseif ($method === 'POST') {
             if (!portal_csrf_valid($_POST['csrf'] ?? null)) throw new PortalDevicesException('sign_in', 403);
             $action = $_POST['action'] ?? '';
             if (!is_string($action) || !in_array($action, ['enrollment_create','enrollment_download','enrollment_revoke','protection_request','protection_retry',
@@ -106,16 +119,42 @@ try {
     } catch (PortalDevicesException $e) { $error = portal_devices_error(isset($choiceError) && $e->reason === 'invalid_request' ? $choiceError : $e->reason); }
     $protection = $_SESSION['portal_protection_request'] ?? null;
     $employee = $_SESSION['portal_employee_protection_request'] ?? null;
-    try {
-        $after = filter_var($_GET['after'] ?? 0, FILTER_VALIDATE_INT, ['options'=>['min_range'=>0]]);
-        if ($after === false) $after = 0;
-        $devices = portal_devices_request(db(), $context, 'devices', ['after'=>$after]);
-        if (portal_devices_can_manage($context)) $enrollments = portal_devices_request(db(), $context, 'enrollments', [])['items'] ?? [];
-    } catch (PortalDevicesException $e) { $error ??= portal_devices_error($e->reason); }
+    $after = 0;
+    if (!$wfhSignIn) {
+        try {
+            $after = filter_var($_GET['after'] ?? 0, FILTER_VALIDATE_INT, ['options'=>['min_range'=>0]]);
+            if ($after === false) $after = 0;
+            $devices = portal_devices_request(db(), $context, 'devices', ['after'=>$after]);
+            if (portal_devices_can_manage($context)) $enrollments = portal_devices_request(db(), $context, 'enrollments', [])['items'] ?? [];
+        } catch (PortalDevicesException $e) { $error ??= portal_devices_error($e->reason); }
+    }
+    $wfhListed = null;
+    if ($method === 'GET' && $wfhContext !== null) {
+        unset($_SESSION[PORTAL_FRONTERA_WFH_CHOICES]);
+        try {
+            $wfhListed = portal_devices_request(db(), $context, 'wfh_devices', []);
+        } catch (Throwable $failure) {
+            $wfhSignIn = $failure instanceof PortalDevicesException && $failure->reason === 'sign_in' && $failure->status === 401;
+        }
+    }
     // No response leaves this page after a revocation or binding change during a service request.
     $fresh = portal_authenticated_context(db());
-    if ($fresh === null || $fresh['identity'] !== $context['identity']) { portal_require_sign_in('Please sign in again.'); exit; }
-    portal_render_devices($fresh, $devices, $enrollments, $error, $download, $notice, $protection, $employee, $choices, $after);
+    $freshWfhContext = portal_frontera_wfh_choice_context($fresh);
+    portal_frontera_wfh_clear_stale_choices($freshWfhContext, time());
+    if ($fresh === null || $fresh['identity'] !== $context['identity'] || $wfhSignIn || $freshWfhContext !== $wfhContext) {
+        unset($_SESSION[PORTAL_FRONTERA_WFH_CHOICES]);
+        portal_require_sign_in('Please sign in again.');
+        exit;
+    }
+    if ($method === 'GET' && $wfhContext !== null) {
+        $connect = portal_frontera_wfh_sessions_enabled();
+        if (!$connect || $wfhListed === null) {
+            unset($_SESSION[PORTAL_FRONTERA_WFH_CONNECT_CHOICES]);
+        }
+        $wfh = ['connect' => $connect,
+            'choices' => $wfhListed === null ? null : portal_frontera_wfh_offer_choices($wfhContext, $wfhListed, time(), $connect)];
+    }
+    portal_render_devices($fresh, $devices, $enrollments, $error, $download, $notice, $protection, $employee, $choices, $after, $wfh);
 } catch (Throwable $e) {
     error_log('[safeharbor-portal-devices] request_failed type=' . $e::class);
     if ($watch) { $watchAnswer(503, ['ok' => false]); exit; }
