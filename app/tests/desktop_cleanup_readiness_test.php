@@ -12,6 +12,29 @@ foreach([
  ['healthy',false],['healthy','true'],['job','safeharbor'],['boot_id','other'],['schema','1']
 ] as [$key,$value]){cr_check(!desktop_cleanup_record_valid(array_replace($r,[$key=>$value]),'milepost',1100,$boot),'refuse '.$key);}
 cr_check(!desktop_cleanup_record_valid($r,'milepost',1092,$boot),'stale refuses');
+$log=tempnam(sys_get_temp_dir(),'cleanup-');
+$priorLog=ini_set('error_log',$log);
+try{
+    foreach([
+        'ready'=>[[true],true,['clock',1091]],
+        'recovered'=>[[false,true],true,['clock',1091,'pause',80000,'clock',1092]],
+        'failed'=>[[false,false],false,['clock',1091,'pause',80000,'clock',1092]],
+    ] as $name=>[$results,$expected,$sequence]){
+        $calls=[];$now=1091;
+        $clock=static function()use(&$calls,&$now):int{$calls[]='clock';return $now++;};
+        $read=static function(int $time)use(&$calls,&$results):bool{$calls[]=$time;return array_shift($results);};
+        $pause=static function(int $delay)use(&$calls):void{$calls[]='pause';$calls[]=$delay;};
+        cr_check(desktop_cleanup_settled($read,$pause,$clock)===$expected&&$calls===$sequence,'timed reads for '.$name);
+        $lines=file($log,FILE_IGNORE_NEW_LINES);
+        cr_check($name==='recovered'?count($lines)===1&&str_ends_with($lines[0],'[safeharbor] desktop cleanup readiness settled on retry'):$lines===[],
+            'only recovery emits one content-free line for '.$name);
+        file_put_contents($log,'');
+    }
+}finally{ini_set('error_log',$priorLog);unlink($log);}
+// The test host lacks a protected selector, so it exits before the live receipt check.
+$available=strstr(file_get_contents(__DIR__.'/../lib/desktop_cleanup_readiness.php'),'function desktop_cleanup_available():bool');
+cr_check(str_contains($available,'return desktop_cleanup_settled(static fn(int $now):bool=>desktop_cleanup_receipts_ready(')
+    &&str_contains($available,"'/run/8west-desktop-cleanup',\$now,\$boot,\$apps,\$uid,\$gid"),'live retry passes each fresh time to the strict reader');
 cr_check(!desktop_cleanup_record_valid($r+['extra'=>true],'milepost',1002,$boot),'unknown field refuses');
 cr_check(!desktop_cleanup_record_valid(array_diff_key($r,['healthy'=>true]),'milepost',1002,$boot),'missing field refuses');
 $legacy=['schema'=>'8west-selected-runtime-identities-v1','apps'=>[
@@ -126,6 +149,8 @@ if(PHP_OS_FAMILY==='Linux'&&function_exists('posix_geteuid')){
         foreach(['milepost','safeharbor'] as $job){mkdir($dir.'/'.$job,0700);chown($dir.'/'.$job,33);chgrp($dir.'/'.$job,33);file_put_contents($dir.'/'.$job.'/status.json',json_encode(array_replace($r,['job'=>$job])));chmod($dir.'/'.$job.'/status.json',0600);chown($dir.'/'.$job.'/status.json',33);chgrp($dir.'/'.$job.'/status.json',33);}
         $ready=static fn()=>desktop_cleanup_receipts_ready($dir,1002,$boot,$legacy['apps'],33,33);
         cr_check($ready(),'both actual files accepted');
+        $stale=static fn(int $now)=>desktop_cleanup_receipts_ready($dir,$now,$boot,$legacy['apps'],33,33);
+        cr_check(!desktop_cleanup_settled($stale,static fn()=>null,static fn()=>1092),'stale receipts still refuse after retry');
         // Deterministic bookkeeping rotation around the unchanged current status.
         $jobDir=$dir.'/safeharbor';clearstatcache(true,$jobDir);$jobBefore=lstat($jobDir);
         $jobAcl=desktop_cleanup_acl($jobDir);$leafBefore=hash_file('sha256',$jobDir.'/status.json');
@@ -147,12 +172,14 @@ if(PHP_OS_FAMILY==='Linux'&&function_exists('posix_geteuid')){
         chmod($file,0644);cr_check(!$ready(),'public receipt refuses');chmod($file,0600);
         file_put_contents($file,'{bad');cr_check(!$ready(),'malformed refuses');
         file_put_contents($file,json_encode(array_replace($r,['job'=>'safeharbor','exit_code'=>1])));cr_check(!$ready(),'peer failure blocks both');
+        cr_check(!desktop_cleanup_settled($ready,static fn()=>null),'unhealthy peer still refuses after retry');
         file_put_contents($file,json_encode(array_replace($r,['job'=>'safeharbor'])));cr_check($ready(),'real peer success restores');
         rename($file,$dir.'/saved');symlink($dir.'/saved',$file);cr_check(!$ready(),'symlink refuses');unlink($file);
         link($dir.'/saved',$file);cr_check(!$ready(),'hardlink refuses');unlink($file);rename($dir.'/saved',$file);
         chmod($dir.'/safeharbor',0755);cr_check(!$ready(),'unsafe directory refuses');chmod($dir.'/safeharbor',0700);
         file_put_contents($file,'{"schema":1,'.substr(json_encode(array_replace($r,['job'=>'safeharbor'])),1));cr_check(!$ready(),'duplicate field refuses');
         unlink($file);cr_check(!$ready(),'missing peer refuses');
+        cr_check(!desktop_cleanup_settled($ready,static fn()=>null),'missing peer still refuses after retry');
     }finally{
         if(is_dir($dir.'/saved-job')){if(is_dir($dir.'/safeharbor'))rmdir($dir.'/safeharbor');rename($dir.'/saved-job',$dir.'/safeharbor');}
         foreach(['previous.next','previous.json'] as $leaf)if(is_file($dir.'/safeharbor/'.$leaf))unlink($dir.'/safeharbor/'.$leaf);
@@ -167,11 +194,20 @@ require_once __DIR__.'/../lib/portal_westy_desktop.php';
 // the normal authorization path from an early cleanup refusal.
 function cfg(string $key,mixed $default=null):mixed{return $default;}
 cr_check(!desktop_cleanup_available(),'test host has no live cleanup authority');
-foreach(['start','bind','observe','observation','action','stop','sign_out','state','result'] as $action){
-    try{portal_desktop_request([],$action,[]);throw new RuntimeException('request unexpectedly allowed');}
-    catch(PortalDesktopException $e){
-        $expected=in_array($action,['stop','sign_out','state','result'],true)?'connection_unavailable':'cleanup_unavailable';
-        cr_check($e->reason===$expected&&$e->status===503,'gate '.$action);
+$log=tempnam(sys_get_temp_dir(),'cleanup-');
+$priorLog=ini_set('error_log',$log);
+try{
+    foreach(['start','bind','observe','observation','action','stop','sign_out','state','result',"bad\noperation"] as $action){
+        try{portal_desktop_request([],$action,[]);throw new RuntimeException('request unexpectedly allowed');}
+        catch(PortalDesktopException $e){
+            $expected=in_array($action,['stop','sign_out','state','result'],true)?'connection_unavailable':'cleanup_unavailable';
+            cr_check($e->reason===$expected&&$e->status===503,'gate '.$action);
+            $lines=file($log,FILE_IGNORE_NEW_LINES);
+            $op=$action==="bad\noperation"?'other':$action;
+            cr_check($expected==='cleanup_unavailable'?count($lines)===1&&str_ends_with($lines[0],'[safeharbor] desktop cleanup gate refused operation='.$op):$lines===[],
+                'only cleanup refusals log the filtered operation');
+            file_put_contents($log,'');
+        }
     }
-}
+}finally{ini_set('error_log',$priorLog);unlink($log);}
 echo "PASS $checks desktop cleanup readiness checks\n";

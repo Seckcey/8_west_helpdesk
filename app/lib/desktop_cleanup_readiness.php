@@ -243,12 +243,28 @@ function desktop_cleanup_receipts_ready(string $directory,int $now,string $boot,
     return true;
 }
 
+/** Retry only receipts. Added wait budget: 80 ms + (2 root + 5 per job) x 250 ms = 3.08 s, plus overhead. */
+function desktop_cleanup_settled(callable $read,callable $pause='usleep',callable $clock='time'):bool
+{
+    if($read($clock()))return true;
+    $pause(80000);
+    if(!$read($clock()))return false;
+    error_log('[safeharbor] desktop cleanup readiness settled on retry');
+    return true;
+}
+
 function desktop_cleanup_available():bool
 {
     if(!function_exists('posix_geteuid')||!function_exists('posix_getegid'))return false;
     if(!desktop_cleanup_ancestors_safe('/etc/8west/php')||!desktop_cleanup_ancestors_safe('/run'))return false;
     $apps=desktop_cleanup_selected('/etc/8west/php/runtime-identities.json');
     if($apps===null||!desktop_cleanup_accounts_match($apps)||!desktop_cleanup_ancestors_safe('/etc/8west/php',$apps))return false;
+    $uid=posix_geteuid();$gid=posix_getegid();
+    if($apps['safeharbor']['uid']!==$uid||$apps['safeharbor']['gid']!==$gid)return false;
     $boot=@file_get_contents('/proc/sys/kernel/random/boot_id');
-    return is_string($boot)&&desktop_cleanup_receipts_ready('/run/8west-desktop-cleanup',time(),trim($boot),$apps,posix_geteuid(),posix_getegid());
+    if(!is_string($boot))return false;
+    $boot=trim($boot);
+    if(preg_match('/\A[0-9a-f-]{36}\z/D',$boot)!==1)return false;
+    return desktop_cleanup_settled(static fn(int $now):bool=>desktop_cleanup_receipts_ready(
+        '/run/8west-desktop-cleanup',$now,$boot,$apps,$uid,$gid));
 }
