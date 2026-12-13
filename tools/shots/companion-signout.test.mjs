@@ -74,8 +74,14 @@ async function companionWindow(t) {
     } };
 }
 
-async function signedOutInTheWindow({ context, page, asked, blocked, sessionFile }) {
-  await page.waitForURL(/\/portal\/signed-out\.php/, { timeout: 10000 });
+async function signedOutInTheWindow({ context, page, asked, blocked, sessionFile }, { doubleClick = false } = {}) {
+  if (doubleClick) {
+    // Observe the loaded document across navigations, since the second POST can abort the first.
+    await page.waitForFunction(() => location.pathname === '/portal/signed-out.php'
+      && document.readyState === 'complete', null, { timeout: 10000 });
+  } else {
+    await page.waitForURL(/\/portal\/signed-out\.php/, { timeout: 10000 });
+  }
   await page.getByRole('heading', { name: 'You’re signed out of Westy' }).waitFor();
   assert.deepEqual(blocked, []);
   assert.deepEqual(asked.filter((url) => !url.startsWith(`${APP}/`)), [], 'something tried to leave the window');
@@ -140,7 +146,8 @@ try {
     await page.mouse.click(x, y);
     await sleep(40);
     await page.mouse.click(x, y);
-    await signedOutInTheWindow(window);
+    await signedOutInTheWindow(window, { doubleClick: true });
+    assert.equal(new URL(page.url()).pathname, '/portal/signed-out.php');
   });
 
   await test('the signed-out page offers the browser, not another sign-in here', async (t) => {
