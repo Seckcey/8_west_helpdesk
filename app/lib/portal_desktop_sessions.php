@@ -395,17 +395,24 @@ function portal_desktop_handoff_take(PDO $pdo,string $id,?callable $revocationCh
         $completed=portal_desktop_handoff_consume($pdo,$row,$context,$priorCsrf);
         $saved=null;
         $cookie=$_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]??null;
-        if($companion){
+        $forget=$companion&&portal_desktop_remembered_hex($cookie);
+        $remember=$companion&&($envelope['remember']??null)===true&&portal_desktop_remembered_hex($envelope['seat']??null)
+            &&!array_key_exists('customer_access',$identity);
+        // Retire the presented record before applying the seat limit. Retry retirement alone
+        // after a rollback, then keep ordinary consumption independent of optional storage.
+        $attempts=$forget?2:($remember?1:0);
+        for($attempt=0;$attempt<$attempts;$attempt++){
             try{
-                if(($envelope['remember']??null)===true&&portal_desktop_remembered_hex($envelope['seat']??null)
-                    &&!array_key_exists('customer_access',$identity)&&portal_desktop_remembered_enabled($pdo)){
-                    $saved=portal_desktop_remembered_create($pdo,$envelope['authority'],$envelope['seat'],$row['pairing_id'],$envelope['device_name']??'');
-                }elseif(portal_desktop_remembered_hex($cookie)&&portal_desktop_remembered_installed($pdo)){
+                if($forget&&portal_desktop_remembered_installed($pdo)){
                     portal_desktop_remembered_forget($pdo,$cookie);
                 }
+                if($attempt===0&&$remember&&portal_desktop_remembered_enabled($pdo)){
+                    $saved=portal_desktop_remembered_create($pdo,$envelope['authority'],$envelope['seat'],$row['pairing_id'],$envelope['device_name']??'');
+                }
                 if(!$pdo->inTransaction())throw new PortalDesktopException('storage');
+                break;
             }catch(Throwable){
-                // Retry only ordinary consumption, under a new lock on the exact original approval.
+                // Recheck the exact original approval under a new lock.
                 if($pdo->inTransaction())$pdo->rollBack();
                 $saved=null;
                 portal_desktop_remembered_log('refused','storage',0,$identity['client_id']);

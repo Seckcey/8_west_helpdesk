@@ -45,8 +45,10 @@ service refusal, including a service authentication error, preserves the record.
 
 The chat identifies the restored account. **Sign out of this computer** ends
 that saved sign-in and clears the cookie, including after the session expires.
-Leaving the box unticked on approval ends the saved sign-in presented by that
-window. Browser sign-out is independent.
+Each new Companion approval ends the saved sign-in presented by that window.
+Checking the box saves a new sign-in when available. Browser sign-out is independent.
+If the saved sign-out cannot be confirmed, the heading is **Sign-out not confirmed**
+and the message reads “We couldn’t confirm that you’re signed out of Westy on this computer. Contact support before anyone else uses this computer.”
 Windows session numbers can use separate profiles, so a new profile can
 require another approval. Up to three records for one person can share a seat.
 Saving another person's sign-in on the seat replaces the previous person's

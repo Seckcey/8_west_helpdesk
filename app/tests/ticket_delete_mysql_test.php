@@ -297,7 +297,7 @@ try {
 
     // ---------------------------------------------------------------- least-privilege runtime accounts
     $allowlist = ['attachments', 'canned_responses', 'clients', 'contacts', 'csat', 'email_threads', 'messages',
-        'portal_desktop_bindings', 'portal_desktop_handoffs', 'portal_westy_accounts', 'portal_westy_ai_attempts',
+        'portal_desktop_bindings', 'portal_desktop_handoffs', 'portal_desktop_remembered', 'portal_westy_accounts', 'portal_westy_ai_attempts',
         'portal_westy_budgets', 'portal_westy_drafts', 'portal_westy_reply_feedback', 'portal_westy_tool_runs',
         'portal_westy_turns', 'svc_rate_buckets', 'svc_support_rate', 'tickets'];
     $existing = array_flip($pdo->query('SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()')->fetchAll(PDO::FETCH_COLUMN));

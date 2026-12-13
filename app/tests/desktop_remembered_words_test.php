@@ -36,6 +36,7 @@ unset($_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]);
 ob_start();portal_render_signed_out(false);$out=ob_get_clean();
 words_check(str_contains($out,'This computer will ask you to sign in next time.'),'T20 signed out');
 ob_start();portal_render_signed_out(true,true);$pending=ob_get_clean();
-words_check(!str_contains($pending,'will ask you to sign in next time')&&!str_contains($pending,'signed out of Westy')
-    &&str_contains($pending,'could not confirm'),'unconfirmed saved sign-out');
+words_check(!str_contains($pending,'will ask you to sign in next time')&&!str_contains($pending,'You’re signed out of Westy')
+    &&str_contains($pending,'>Sign-out not confirmed</h2>')
+    &&str_contains($pending,'We couldn’t confirm that you’re signed out of Westy on this computer. Contact support before anyone else uses this computer.'),'unconfirmed saved sign-out');
 echo "PASS remembered desktop wording\n";

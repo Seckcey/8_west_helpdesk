@@ -36,7 +36,7 @@ if ($paired || ($_POST['window'] ?? null) === 'companion') {
         portal_render_error(403, 'Request rejected', 'The sign-out request expired. Return to the portal and try again.');
         exit;
     }
-    $savedOpen = !$paired && !$hasCookie && $proof !== null;
+    $savedOpen = false;
     if (is_int($record) || $hasCookie) {
         try {
             $pdo = db();
@@ -61,6 +61,7 @@ if ($paired || ($_POST['window'] ?? null) === 'companion') {
     $query = [];
     if (!$ended) $query['connection'] = 'open';
     if ($savedOpen) $query['saved'] = 'open';
+    elseif (!$ended && ($hasCookie || is_int($record))) $query['saved'] = 'ended';
     header('Location: /portal/signed-out.php' . ($query ? '?' . http_build_query($query) : ''), true, 302);
     exit;
 }

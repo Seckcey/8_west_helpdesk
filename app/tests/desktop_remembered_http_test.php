@@ -114,12 +114,19 @@ try{
             &&preg_match('~Location: (/portal/signed-out\.php[^\r\n]*)~i',$headers,$next),'T15 saved sign-out after session closure');
         [$status,$page]=$http($next[1]);
         if($unconfirmed){
-            remembered_check($status===200&&str_contains($page,'could not confirm')&&!str_contains($page,'will ask you to sign in next time')
-                &&!str_contains($page,'signed out of Westy'),'T15 states only confirmed outcomes');
+            remembered_check($status===200&&str_contains($page,'Sign-out not confirmed')&&!str_contains($page,'will ask you to sign in next time')
+                &&str_contains($page,'We couldn’t confirm that you’re signed out of Westy on this computer. Contact support before anyone else uses this computer.')
+                &&!str_contains($page,'You’re signed out of Westy'),'T15 states only confirmed outcomes');
         }else{
             $q=$pdo->prepare('SELECT * FROM portal_desktop_remembered WHERE id=?');$q->execute([$record]);$ended=$q->fetch();
             remembered_check($ended['end_reason']==='signed_out'&&$ended['token_hash']===null&&$ended['authority_json']===null
                 &&str_contains($page,'will ask you to sign in next time'),'T15 record ended without session');
+            [$status,,$headers]=$http('/portal/logout.php','',http_build_query($form),['Sec-Fetch-Site: same-origin']);
+            remembered_check($status===302&&str_contains($headers,"Location: /portal/signed-out.php?connection=open\r\n")
+                &&!str_contains($headers,'safeharbor_westy_pc='),'T15 second submission without cookies');
+            [$status,$page]=$http('/portal/signed-out.php?connection=open');
+            remembered_check($status===200&&!str_contains($page,'Sign-out not confirmed')&&!str_contains($page,'will ask you to sign in next time')
+                &&!str_contains($page,'Contact support before anyone else uses this computer.'),'T15 second submission makes no saved sign-in claim');
         }
     }
     echo "PASS remembered desktop HTTP\n";

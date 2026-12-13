@@ -188,6 +188,12 @@ remembered_approve(false);
 unset($_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]);
 remembered_check(remembered_ended($presented,'signed_out')&&remembered_row($saved)['state']==='active'
     &&!isset($_SESSION['desktop_remembered']),'T2 unchecked ends only the presented record');
+$presented=remembered_new();$_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]=$presented['token'];
+remembered_approve();
+unset($_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]);
+remembered_check(remembered_ended($presented,'signed_out')&&remembered_row($saved)['state']==='active'
+    &&$_SESSION['desktop_remembered']['id']!==$presented['id']
+    &&remembered_row($_SESSION['desktop_remembered'])['state']==='active','checked approval replaces only the presented record');
 foreach(['device_unavailable','device_reassigned','wrong_company','actor_unavailable','customer_unavailable','read_only'] as $reason){
     $saved=remembered_new();
     remembered_check(remembered_try($saved,null,$refuse(403,$reason))==='no'&&remembered_ended($saved,$reason),'T12 '.$reason);
@@ -224,7 +230,11 @@ portal_desktop_prune($pdo);
 remembered_check(remembered_row($first)===[]&&remembered_ended($second,'expired')&&remembered_ended($other,'replaced')
     &&remembered_row($third)['state']==='active','T18 expire and retain only recent audit');
 $root=$pdo;
-foreach([true,false] as $whole){
+foreach([[true,false],[false,false],[true,true],[false,true]] as [$whole,$withCookie]){
+    if($withCookie){
+        $presented=remembered_new();
+        $_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]=$presented['token'];
+    }
     $pdo=new class("mysql:host=$host;port=$port;dbname=$schema;charset=utf8mb4",$user,$pass,
         [PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_DEFAULT_FETCH_MODE=>PDO::FETCH_ASSOC]) extends PDO {
         public bool $whole;
@@ -240,13 +250,15 @@ foreach([true,false] as $whole){
     };
     $pdo->whole=$whole;
     remembered_approve();
+    unset($_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]);
+    if($withCookie)remembered_check(remembered_ended($presented,'signed_out'),'ordinary approval retires the presented record after storage rollback');
     $receipt=$_SESSION['desktop_handoff_completed'];
     $q=$pdo->prepare("SELECT COUNT(*) FROM portal_desktop_handoffs WHERE handoff_id=? AND state='consumed' AND identity_json IS NULL");
     $q->execute([$receipt['handoff_id']]);
     remembered_check($pdo->inserts===1&&(int)$q->fetchColumn()===1&&portal_authenticated_context($pdo)!==null
         &&!isset($_SESSION['desktop_remembered'])&&portal_desktop_handoff_completed($pdo,$receipt['handoff_id']),'ordinary approval with unavailable storage');
+    $pdo=$root;
 }
-$pdo=$root;
 $runtimeUser='remember_'.bin2hex(random_bytes(5));$runtimePass=bin2hex(random_bytes(24));
 $account=$root->quote($runtimeUser)."@'%'";
 $root->exec('CREATE USER '.$account.' IDENTIFIED BY '.$root->quote($runtimePass));
@@ -269,5 +281,15 @@ remembered_check(remembered_try($third)==='done','stream starts with live record
 $stream=session_id();
 portal_desktop_remembered_end($pdo,$third['id'],'signed_out');
 remembered_check(portal_stream_authenticated_context($pdo,$stream)===null&&portal_local_identity()===null,'stream drops ended record');
+$presented=remembered_new();
+$_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]=$presented['token'];
+$pdo->exec("CREATE TRIGGER test_forget BEFORE UPDATE ON portal_desktop_remembered FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture'");
+try{
+    remembered_approve();
+    remembered_check(portal_authenticated_context($pdo)!==null&&!isset($_SESSION['desktop_remembered']),'ordinary sign-in remains available during maintenance');
+}finally{
+    unset($_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]);
+    $pdo->exec('DROP TRIGGER test_forget');
+}
 portal_destroy_session();
 echo "PASS remembered desktop MySQL\n";

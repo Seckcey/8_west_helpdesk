@@ -920,12 +920,12 @@ try {
     $freshContactScopeTriggerContract = id_mysql_contact_scope_trigger_contract($pdo);
     // Desktop authority and tool continuations are fresh-install-only DDL,
     // outside this contact-scope replay. Reset only their empty disposable fixtures.
-    foreach (['portal_desktop_bindings', 'portal_desktop_handoffs', 'portal_westy_tool_runs'] as $table) {
+    foreach (['portal_desktop_bindings', 'portal_desktop_handoffs', 'portal_desktop_remembered', 'portal_westy_tool_runs'] as $table) {
         if ((int) $pdo->query("SELECT COUNT(*) FROM `{$table}`")->fetchColumn() !== 0) {
             throw new RuntimeException('Refusing to reset populated desktop authority fixture');
         }
     }
-    $pdo->exec('DROP TABLE portal_desktop_bindings, portal_desktop_handoffs, portal_westy_tool_runs');
+    $pdo->exec('DROP TABLE portal_desktop_bindings, portal_desktop_handoffs, portal_desktop_remembered, portal_westy_tool_runs');
     id_mysql_execute_file($pdo, $schemaPath);
     id_mysql_check(
         count($freshContactScopeTriggerContract) === 12
