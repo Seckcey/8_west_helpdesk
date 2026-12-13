@@ -66,7 +66,7 @@ if (getenv('SAFEHARBOR_COASTMARK_V3_RACE_WORKER') === '1') {
     $pdo = new PDO($serverDsn . ';dbname=' . $database, $user, $pass, $options);
     $pdo->exec("SET time_zone='+00:00'");
     $pdo->exec('SET SESSION innodb_lock_wait_timeout=15');
-    echo "ready\n";
+    echo 'ready ' . $pdo->query('SELECT CONNECTION_ID()')->fetchColumn() . "\n";
     flush();
     $result = coastmark_time_export_claim(
         $pdo,
@@ -224,7 +224,7 @@ function cm_v3_worker(string $database, int $entry, string $suffix): array
     ];
     $pipes = [];
     $process = proc_open(
-        [PHP_BINARY, __FILE__],
+        [PHP_BINARY, '-d', 'display_errors=stderr', '-d', 'log_errors=0', '-d', 'error_reporting=-1', __FILE__],
         [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
         $pipes,
         __DIR__,
@@ -233,8 +233,10 @@ function cm_v3_worker(string $database, int $entry, string $suffix): array
     if (!is_resource($process)) throw new RuntimeException('Cannot start race worker.');
     fclose($pipes[0]);
     $ready = fgets($pipes[1]);
-    if (trim((string) $ready) !== 'ready') throw new RuntimeException('Race worker did not become ready.');
-    return ['process' => $process, 'pipes' => $pipes];
+    if (!preg_match('/\Aready ([1-9][0-9]*)\z/', trim((string) $ready), $match)) {
+        throw new RuntimeException('Race worker did not become ready.');
+    }
+    return ['process' => $process, 'pipes' => $pipes, 'connection' => (int) $match[1]];
 }
 /** @return array{exit:int,payload:?array,stderr:string} */
 function cm_v3_finish(array $worker): array
@@ -246,6 +248,36 @@ function cm_v3_finish(array $worker): array
     $exit = proc_close($worker['process']);
     $payload = json_decode(trim((string) $stdout), true);
     return ['exit' => $exit, 'payload' => is_array($payload) ? $payload : null, 'stderr' => $stderr];
+}
+
+function cm_v3_commit_when_blocked(PDO $locker, string $table, array $workers): void
+{
+    $connections = array_column($workers, 'connection');
+    $expected = count($workers);
+    $slots = implode(',', array_fill(0, $expected, '?'));
+    try {
+        $query = $locker->prepare("SELECT COUNT(DISTINCT t.PROCESSLIST_ID)
+            FROM performance_schema.data_locks l
+            JOIN performance_schema.threads t ON t.THREAD_ID=l.THREAD_ID
+            WHERE l.OBJECT_SCHEMA=DATABASE() AND l.OBJECT_NAME=? AND l.LOCK_STATUS='WAITING'
+              AND t.PROCESSLIST_ID IN ({$slots})");
+        // Leave headroom before the workers' 15-second InnoDB timeout.
+        $deadline = hrtime(true) + 10_000_000_000;
+        do {
+            $query->execute([$table, ...$connections]);
+            $waiting = (int) $query->fetchColumn();
+            if ($waiting === $expected) {
+                $locker->commit();
+                return;
+            }
+            usleep(20_000);
+        } while (hrtime(true) < $deadline);
+        throw new RuntimeException("After 10s, {$waiting} of {$expected} race workers were waiting on {$table}.");
+    } catch (Throwable $error) {
+        if ($locker->inTransaction()) $locker->rollBack();
+        foreach ($workers as $worker) cm_v3_finish($worker);
+        throw $error;
+    }
 }
 
 $runId = bin2hex(random_bytes(6));
@@ -1045,8 +1077,7 @@ try {
     $locker->query('SELECT id FROM tenants WHERE id=1 FOR UPDATE')->fetchColumn();
     $workerA = cm_v3_worker($database, 502, 'a');
     $workerB = cm_v3_worker($database, 502, 'b');
-    usleep(250_000);
-    $locker->commit();
+    cm_v3_commit_when_blocked($locker, 'tenants', [$workerA, $workerB]);
     $resultA = cm_v3_finish($workerA);
     $resultB = cm_v3_finish($workerB);
     $payloads = [$resultA['payload'], $resultB['payload']];
@@ -1094,14 +1125,16 @@ try {
     $bindingLocker->exec("UPDATE suite_customer_sync_bindings
       SET status='inactive' WHERE tenant_id=1 AND client_id=11");
     $bindingWorker = cm_v3_worker($database, 503, 'c');
-    usleep(250_000);
-    $bindingLocker->commit();
+    cm_v3_commit_when_blocked($bindingLocker, 'suite_customer_sync_bindings', [$bindingWorker]);
     $bindingRace = cm_v3_finish($bindingWorker);
-    cm_v3_check('claim trigger closes an active-customer-binding deactivation race',
-        $bindingRace['exit'] !== 0
+    $bindingRefused = $bindingRace['exit'] !== 0
         && str_contains($bindingRace['stderr'], 'active matching customer binding')
         && (int) $pdo->query('SELECT COUNT(*) FROM coastmark_time_export_claims WHERE time_entry_id=503')
-            ->fetchColumn() === 0);
+            ->fetchColumn() === 0;
+    cm_v3_check('claim trigger closes an active-customer-binding deactivation race', $bindingRefused);
+    if (!$bindingRefused) {
+        fwrite(STDERR, "# Deactivation worker exit={$bindingRace['exit']} stderr={$bindingRace['stderr']}\n");
+    }
     $pdo->exec("UPDATE suite_customer_sync_bindings
       SET status='active' WHERE tenant_id=1 AND client_id=11");
 
