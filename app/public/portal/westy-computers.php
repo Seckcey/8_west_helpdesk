@@ -37,19 +37,18 @@ try {
     $computers = portal_desktop_remembered_list($pdo, $context);
     if ($method === 'POST') {
         if ($result === null) {
-            $name = 'that computer';
             foreach ($computers as $computer) {
                 if (hash_equals($computer['reference'], $reference)) {
-                    $name = $computer['name'];
+                    $error = "Westy could not sign out on {$computer['name']}. Try again.";
                     break;
                 }
             }
-            $error = "Westy could not sign out on $name. Try again.";
+            if ($error === null) $notice = 'That computer is already signed out.';
         } else {
             $name = $result['name'];
             $notice = $result['connection_ended']
                 ? "Westy is signed out on $name. It will ask for a sign-in next time."
-                : "Westy is signed out on $name. If it is open there now, the chat closes straight away and the computer connection ends within 30 minutes.";
+                : "Westy is signed out on $name. If it's open there now, the chat closes right away and its connection to the computer ends within 30 minutes.";
         }
     }
     $context['chat_button_placement'] = 'inline';
@@ -58,7 +57,7 @@ try {
 <main class="portal-devices portal-computer-access">
   <header class="portal-devices-heading">
     <div><h1>Where Westy is signed in</h1>
-      <p>These are the computers where Westy opens without asking you to sign in. Sign out any you no longer use or don't recognise.</p>
+      <p>Westy stays signed in on these computers. Sign out any you don't use or don't recognize.</p>
     </div>
     <div class="portal-devices-actions"><?php portal_westy_button(); ?></div>
   </header>
@@ -92,8 +91,8 @@ try {
       <?php endforeach; ?>
     </section>
   <?php endif; ?>
-  <p>Computers where you didn't choose to stay signed in aren't listed. They sign out on their own.</p>
-  <p>If you don't recognise a computer, also change your password in <a href="<?= portal_h(portal_issuer_origin()) ?>/settings.php">My settings</a>.</p>
+  <p>Macs, and computers where you didn't choose to stay signed in, aren't listed.</p>
+  <p>If you don't recognize a computer, also change your password in <a href="<?= portal_h(portal_issuer_origin()) ?>/settings.php">My settings</a>.</p>
 </main>
 <?php
     portal_page_end();

@@ -158,7 +158,7 @@ function portal_desktop_attach(PDO $pdo,array $context,string $pair,?callable $b
                     ->execute([$pair,$record,...$person]);
             }
         }catch(Throwable){
-            // Pairing has already succeeded. Saving the new pairing is best effort.
+            portal_desktop_remembered_log('refused','pairing_write_failed',0,0);
         }
     }
     return $state;

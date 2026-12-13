@@ -68,9 +68,9 @@ try{
     remembered_check($status===200&&$page->evaluate("string($link)")==='Where Westy is signed in'
         &&$page->evaluate('string(//main//h1)')==='Where Westy is signed in','L9 account and heading');
     $text=$page->evaluate('string(//main)');
-    foreach(["These are the computers where Westy opens without asking you to sign in. Sign out any you no longer use or don't recognise.",
-        "Computers where you didn't choose to stay signed in aren't listed. They sign out on their own.",
-        "If you don't recognise a computer, also change your password in My settings.",
+    foreach(["Westy stays signed in on these computers. Sign out any you don't use or don't recognize.",
+        "Macs, and computers where you didn't choose to stay signed in, aren't listed.",
+        "If you don't recognize a computer, also change your password in My settings.",
         'Signed in ','Last opened ','Not opened since','Stays signed in until '] as $line)
         remembered_check(str_contains($text,$line),'L9 page wording');
     $forms=[];
@@ -104,9 +104,14 @@ try{
     $configure(true,503);
     [$status,$page]=$http($browser,$form);
     remembered_check($status===200&&$state($saved)===['state'=>'ended','end_reason'=>'signed_out_remote']
-        &&$page->evaluate('string(//main//*[@role="status"])')==="Westy is signed out on $name. If it is open there now, the chat closes straight away and the computer connection ends within 30 minutes.",
+        &&$page->evaluate('string(//main//*[@role="status"])')==="Westy is signed out on $name. If it's open there now, the chat closes right away and its connection to the computer ends within 30 minutes.",
         'L4 connection timing');
-    $http($browser,$form);
+    $alreadyOut=static function(array $form)use($http,$browser):void{
+        [$status,$page]=$http($browser,$form);
+        remembered_check($status===200&&$page->evaluate('string(//main//*[@role="status"])')==='That computer is already signed out.'
+            &&$page->query('//main//*[@role="alert"]')->length===0,'L5 already signed out');
+    };
+    $alreadyOut($form);
     remembered_check(file_get_contents($runtime.'/actions')==="sign_out\n",'L5 repeat post');
     $configure(false,200);
     [$status,$page]=$http($browser);
@@ -117,6 +122,15 @@ try{
         &&$page->evaluate('string(//main//*[@role="status"])')==="Westy is signed out on $fallback. It will ask for a sign-in next time."
         &&str_contains($page->evaluate('string(//main)'),$empty),'L8/L9 sign out and empty list');
     $configure(true,200);
+    $pdo->beginTransaction();
+    $expiring=portal_desktop_remembered_create($pdo,$identity,cfg('fixture_seat'),bin2hex(random_bytes(16)),'');
+    $pdo->commit();
+    [,$page]=$http($browser);
+    $reference=$page->evaluate('string(//main//input[@name="reference"]/@value)');
+    remembered_check(portal_desktop_remembered_hex($reference),'L5 form before expiry');
+    $pdo->prepare("UPDATE portal_desktop_remembered SET expires_at=UTC_TIMESTAMP() WHERE $where")->execute([$expiring['id'],...$scope]);
+    $alreadyOut(['csrf'=>$csrf,'reference'=>$reference]);
+    remembered_check(file_get_contents($runtime.'/actions')==="sign_out\nsign_out\n",'L5 expired selection');
     $pdo->exec('DROP TABLE portal_desktop_remembered');
     [$status,$page]=$http($browser);
     remembered_check($status===200&&$page->query($link)->length===0&&str_contains($page->evaluate('string(//main)'),$empty),'L8 table absent');

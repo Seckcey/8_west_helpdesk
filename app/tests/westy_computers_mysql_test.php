@@ -5,12 +5,12 @@ session_save_path($runtime.'/sessions');
 portal_session_start();
 $_SESSION[PORTAL_SESSION_KEY]=$identity;
 
-$save=static function(array $changes=[])use($pdo,$identity):array{
+$save=static function(array $changes=[],?string $seat=null)use($pdo,$identity):array{
     $person=array_replace($identity,$changes);
     $pair=bin2hex(random_bytes(16));
     $name=bin2hex(random_bytes(8));
     $pdo->beginTransaction();
-    $saved=portal_desktop_remembered_create($pdo,$person,bin2hex(random_bytes(32)),$pair,$name);
+    $saved=portal_desktop_remembered_create($pdo,$person,$seat??bin2hex(random_bytes(32)),$pair,$name);
     $pdo->commit();
     return $saved+['name'=>$name,'pair'=>$pair,'scope'=>[$person['tenant_id'],$person['client_id'],$person['binding_id'],$person['subject']]];
 };
@@ -80,11 +80,23 @@ $next=$save();
 $newPair=bin2hex(random_bytes(16));
 portal_desktop_attach($pdo,$context,bin2hex(random_bytes(16)));
 remembered_check($read($next)['last_pairing_id']===$next['pair'],'L6 ordinary attach');
+foreach($other as $foreign){
+    $before=$read($foreign);
+    $_SESSION['desktop_remembered']=['id'=>$foreign['id'],'expires_at'=>$foreign['expires_at']];
+    portal_desktop_attach($pdo,$context,bin2hex(random_bytes(16)));
+    remembered_check($read($foreign)===$before&&$read($next)['last_pairing_id']===$next['pair'],'L6 marker belongs to another person');
+}
 $_SESSION['desktop_remembered']=['id'=>$next['id'],'expires_at'=>$next['expires_at']];
 remembered_check(portal_authenticated_context($pdo)!==null,'L6 live marker');
 $pdo->exec("CREATE TRIGGER test_attach BEFORE UPDATE ON portal_desktop_remembered FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture'");
-$attached=portal_desktop_attach($pdo,$context,$newPair);
+$logPath=$runtime.'/attach.log';
+$previousLog=ini_set('error_log',$logPath);
+try{$attached=portal_desktop_attach($pdo,$context,$newPair);}
+finally{ini_set('error_log',$previousLog);}
 $pdo->exec('DROP TRIGGER test_attach');
+remembered_check(is_file($logPath)&&count(file($logPath))===1
+    &&preg_match('/westy_remembered .*reason=pairing_write_failed record=0 client=0$/',file_get_contents($logPath))===1,
+    'L6 one anonymous pairing write event');
 remembered_check($attached['session_id']===$newPair&&$_SESSION['desktop_companion_session']===$newPair
     &&$read($next)['last_pairing_id']===$next['pair'],'L6 attach independent of saved sign-in write');
 portal_desktop_attach($pdo,$context,$newPair);
@@ -94,4 +106,21 @@ remembered_check(array_column(portal_desktop_remembered_list($pdo,$context),'nam
 $result=portal_desktop_remembered_sign_out($pdo,$context,portal_desktop_remembered_reference($next['id']),$transport);
 remembered_check($result===['name'=>$next['name'],'connection_ended'=>true]&&$read($next)['end_reason']==='signed_out_remote'
     &&$calls===[['sign_out',$own['pair'],false],['sign_out',$newPair,false]],'L6/L8 latest pairing with saving off');
+
+$config['portal']['desktop_remember_enabled']=true;
+$saved=$save([],cfg('fixture_seat'));
+portal_destroy_session();
+$restoredPair=bin2hex(random_bytes(16));
+$handoff=portal_desktop_handoff_create($pdo,$restoredPair);
+remembered_check(portal_desktop_remembered_resume($pdo,$handoff,remembered_proof($restoredPair),$saved['token'])==='done',
+    'L6 restore sign-in');
+$before=$read($saved);
+remembered_check(portal_desktop_remembered_sign_out($pdo,$context,portal_desktop_remembered_reference($saved['id']),$transport)===null
+    &&$read($saved)===$before&&count($calls)===2,'L3 current computer uses local sign-out');
+portal_destroy_session();
+portal_session_start();
+$_SESSION[PORTAL_SESSION_KEY]=$identity;
+$result=portal_desktop_remembered_sign_out($pdo,$context,portal_desktop_remembered_reference($saved['id']),$transport);
+remembered_check($result===['name'=>$saved['name'],'connection_ended'=>true]&&count($calls)===3
+    &&$calls[2]===['sign_out',$restoredPair,false],'L6 restored pairing');
 echo "PASS Westy computers MySQL\n";

@@ -53,16 +53,20 @@ If the saved sign-out cannot be confirmed, the heading is **Sign-out not confirm
 and the message reads “We couldn’t confirm that you’re signed out of Westy on this computer. Contact support before anyone else uses this computer.”
 Windows session numbers can use separate profiles, so a new profile can
 require another approval. Up to three records for one person can share a seat.
-
-Under **Account**, **Where Westy is signed in** lists your active saved sign-ins
-for the selected client, even when saving new sign-ins is turned off. Choose
-**Sign out** beside a computer to end its saved sign-in. On this computer the
-button uses the usual sign-out form. On another computer the chat closes on
-its next request. If the connection ending cannot be confirmed, it expires
-within 30 minutes. Computers without a saved sign-in do not appear here.
 Saving another person's sign-in on the seat replaces the previous person's
 records. A mismatched seat ends the record and produces a warning. Reinstalling
 the agent can cause this if its identifier changes.
+
+Under **Account**, **Where Westy is signed in** lists your active saved sign-ins
+for the selected client, even when saving new sign-ins is turned off.
+Westy stays signed in on these computers. Sign out any you don't use or don't recognize.
+Macs, and computers where you didn't choose to stay signed in, aren't listed.
+If you don't recognize a computer, also change your password in My settings.
+
+Choose **Sign out** beside a computer. **This computer** uses the usual sign-out
+form. If the saved sign-in already ended, the page says “That computer is already signed out.”
+If Westy cannot confirm that the connection ended, the page says
+“Westy is signed out on {name}. If it's open there now, the chat closes right away and its connection to the computer ends within 30 minutes.”
 
 Write the request in the portal or companion chat. After the response completes,
 Computer control can continue that same request on a connected computer. Choose
