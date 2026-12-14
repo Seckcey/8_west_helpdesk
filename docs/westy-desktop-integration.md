@@ -24,13 +24,21 @@ credentials, and browser cookies are never copied into the native executor.
 For a direct customer account, **Keep Westy signed in on this computer**
 starts checked when the desktop service confirms a Windows seat. Uncheck this
 if you share this Windows login. Anyone who can use that account on that computer can
-use the saved sign-in. Staff using customer access, Macs and older services
-without a seat keep the ordinary handoff.
+use the saved sign-in. Macs and older services without a seat keep the ordinary handoff.
 
-Browser approval starts a 30-day sign-in. When Westy starts or reconnects and
+For provider staff with explicit access, the box starts **unchecked**. Check
+it only on your own computer, never on a client's. Review the computer and
+client shown before choosing Connect. The saved sign-in covers only that
+client and Windows account on that computer. Changing clients requires the
+browser. Automatic access keeps the web deadline and cannot be saved.
+If the client, access reference, generation or seat changes during approval,
+the original choice to save does not carry over.
+
+By default, browser approval starts a 30-day sign-in. When Westy starts or reconnects and
 successfully restores the saved sign-in, the new deadline is 30 days from
-that restore, up to 180 days from the original approval. The deadline moves
-only when that adds at least one day. At the deadline, sign in again.
+that restore, up to 180 days from the original approval. Direct customer
+deadlines move only when that adds at least one day. Provider staff deadlines
+follow each successful restore. At the deadline, sign in again.
 A window that stays open continuously keeps its own deadline.
 
 Only the Companion that proves the
@@ -53,6 +61,14 @@ pairing's deadline. Westy checks for up to 15 minutes, retrying temporary failur
 script does not run, the browser button appears after 30 seconds. An unrecognized
 service refusal, including a service authentication error, preserves the record.
 
+For provider staff, Westy checks explicit access before preview and again
+after binding, before completing sign-in. An account revocation, a change to
+the selected access or a confirmed withdrawal ends the saved sign-in at
+restore. A timeout, an unavailable identity service or a malformed reply
+preserves the record without granting access. If the final check fails,
+Westy discards the new session and tries to disconnect the pairing. Open
+windows recheck identity and explicit access on each request.
+
 The chat identifies the restored account. **Sign out of this computer** ends
 that saved sign-in and clears the cookie, including after the session expires.
 Each new Companion approval ends the saved sign-in presented by that window.
@@ -66,7 +82,11 @@ records. A mismatched seat ends the record and produces a warning. Reinstalling
 the agent can cause this if its identifier changes.
 
 Under **Account**, **Where Westy is signed in** lists your active saved sign-ins
-for the selected client, even when saving new sign-ins is turned off.
+for the selected client. Direct customers can still open the list when
+saving is off. Provider staff see the link while staff saving is enabled.
+Their list shows only their own provider staff sign-ins for this client,
+plus a count for other clients of the same provider. Switch clients in the
+browser to see those computers.
 Westy stays signed in on these computers. Sign out any you don't use or don't recognize.
 Macs, and computers where you didn't choose to stay signed in, aren't listed.
 If you don't recognize a computer, also change your password in My settings.
@@ -134,9 +154,25 @@ on its next request, including sessions just approved with the box checked.
 The switch leaves saved records intact. Turning it back on before they expire
 makes them usable again if the cookie, seat and access checks still pass.
 
+Provider staff use the same table and need no further migration.
+`portal.desktop_remember_staff_enabled` defaults to `true`. If set, only
+boolean `true` enables it, and the main switch must also be on. Turning it
+off stops staff saves and restores and closes saved staff sessions on the
+next request. Records remain until expiry. Configure two-step sign-in for
+provider staff in the identity service.
+
+`portal.desktop_remember_staff_idle_days` defaults to 30 (range 1–30).
+`portal.desktop_remember_staff_max_days` defaults to 180 (range 1–180).
+Values are clamped to those ranges. The earlier deadline applies, measured
+from the last successful restore or approval for idle time and from the
+original approval for the maximum. Shorter limits apply to existing staff
+records on restore, at the next request in an open window and during cleanup.
+Direct customer limits stay unchanged.
+
 Renewal defaults on. Set `portal.desktop_remember_renew_enabled` to `false`
 to keep each saved deadline in place without signing anyone out. Restores
-still work until that deadline. The checkbox then reads **Keep Westy signed
+still work until that deadline, subject to any shortened staff limits.
+The direct customer checkbox then reads **Keep Westy signed
 in on this computer for 30 days**.
 
 To end one person's saved sign-in, ask them to choose **Sign out of this computer**

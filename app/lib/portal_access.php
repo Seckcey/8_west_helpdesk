@@ -88,9 +88,7 @@ function portal_identity_binding(PDO $pdo,array $identity,?callable $transport=n
     try{
         $resolved=portal_access_resolve($identity,$selected,$transport);
         if($resolved['item']!=$selected)return null; // same comparison as the list path
-        $b=portal_access_local_binding($pdo,$selected);
-        return is_array($b) && (int)$b['id']===$identity['binding_id'] && (int)$b['tenant_id']===$identity['tenant_id']
-            && (int)$b['client_id']===$identity['client_id'] ? $b : null;
+        return portal_access_selected_binding($pdo,$identity);
     }catch(PortalDevicesException){}
     try{$choices=portal_access_choices($pdo,$identity,$transport);}
     catch(PortalDevicesException $error){throw new PortalIdentityUnavailableException('Customer access validation is temporarily unavailable.',0,$error);}
@@ -103,8 +101,15 @@ function portal_identity_binding(PDO $pdo,array $identity,?callable $transport=n
     return null; // A vanished membership never selects another customer.
 }
 
-/** One signed Milepost customer-access request with the principal's own actor; returns its result. */
-function portal_access_service(array $principal,string $action,array $input,?callable $transport=null): array
+function portal_access_selected_binding(PDO $pdo,array $identity):?array
+{
+    $b=portal_access_local_binding($pdo,$identity['customer_access']);
+    return is_array($b) && (int)$b['id']===$identity['binding_id'] && (int)$b['tenant_id']===$identity['tenant_id']
+        && (int)$b['client_id']===$identity['client_id'] ? $b : null;
+}
+
+/** One signed customer access request with the principal's own actor. */
+function portal_access_response(array $principal,string $action,array $input,?callable $transport):array
 {
     require_once __DIR__.'/portal_devices.php';
     $config=portal_devices_config();
@@ -117,13 +122,23 @@ function portal_access_service(array $principal,string $action,array $input,?cal
         'X-Portal-Signature: '.hash_hmac('sha256',$preimage,$config['secret'])];
     $response=($transport??'portal_devices_transport')($config['endpoint'],$body,$headers);
     try{$result=json_decode($response['body'],true,12,JSON_THROW_ON_ERROR);}catch(Throwable){throw new PortalDevicesException('customer_access_unavailable');}
-    if(($response['status']??0)!==200 || ($result['ok']??null)!==true || ($result['contract']??null)!==PORTAL_DEVICES_CONTEXT
+    return [$response['status']??0,$result];
+}
+
+function portal_access_result(array $principal,mixed $status,mixed $result):array
+{
+    if($status!==200 || ($result['ok']??null)!==true || ($result['contract']??null)!==PORTAL_DEVICES_CONTEXT
         || !is_array($result['result']??null) || !portal_devices_keys($result['result'],['item','automatic'])
         || !is_bool($result['result']['automatic']) || !portal_access_shape($result['result']['item'],$principal))
         throw new PortalDevicesException('customer_access_unavailable');
     try{portal_identity_tenant_slug($result['result']['item']['identity_tenant_slug']);}
     catch(Throwable){throw new PortalDevicesException('customer_access_unavailable');}
     return $result['result'];
+}
+
+function portal_access_service(array $principal,string $action,array $input,?callable $transport=null): array
+{
+    return portal_access_result($principal,...portal_access_response($principal,$action,$input,$transport));
 }
 
 /** The principal's current access to one already selected customer, without the list. */
@@ -135,6 +150,36 @@ function portal_access_resolve(array $principal,array $selected,?callable $trans
     $input=['provider_slug'=>$selected['provider_slug'],'customer_id'=>$selected['customer_id']];
     if($use)$input['use']=true;
     return portal_access_service($principal,'access_resolve',$input,$transport);
+}
+
+/** MySQL reorders JSON keys. Compare every value with its original type. */
+function portal_access_same(array $selected,array $item):bool
+{
+    ksort($selected);ksort($item);
+    ksort($selected['access']);ksort($item['access']);
+    return $selected===$item;
+}
+
+/** A saved sign-in needs explicit access. A missing answer cannot prove that access ended. */
+function portal_access_explicit_state(array $identity,?callable $transport=null):string
+{
+    $selected=$identity['customer_access']??null;
+    if(!portal_access_shape($selected,$identity))return 'unknown';
+    try{
+        [$status,$result]=portal_access_response($identity,'access_resolve',
+            ['provider_slug'=>$selected['provider_slug'],'customer_id'=>$selected['customer_id']],$transport);
+        if(is_int($status)&&$status>=400&&$status<500&&($result['ok']??null)===false
+            &&in_array($result['reason']??null,['customer_access_unavailable','customer_access_changed','customer_unavailable'],true))
+            return 'ended';
+        // A well-formed answer naming a changed identity role or tenant also ends this access.
+        $actor=$result['result']['item']['access']??null;
+        $slug=$actor['identity_tenant_slug']??null;
+        $role=$actor['identity_role']??null;
+        if(!is_string($slug)||!preg_match('/\A[a-z0-9][a-z0-9-]{0,62}\z/D',$slug)
+            ||!is_string($role)||!array_key_exists($role,EightWest\Id\KNOWN_ROLES))return 'unknown';
+        $answer=portal_access_result(['identity_tenant_slug'=>$slug,'role'=>$role],$status,$result);
+        return !$answer['automatic']&&portal_access_same($selected,$answer['item'])?'current':'ended';
+    }catch(Throwable){return 'unknown';}
 }
 
 /**
@@ -223,6 +268,8 @@ function portal_access_install(array $principal,array $b,array $access): array
     $identity['customer_access']=$access;
     $_SESSION[PORTAL_SESSION_KEY]=$identity;
     $_SESSION[PORTAL_CSRF_KEY]=bin2hex(random_bytes(32));
-    unset($_SESSION[PORTAL_ACCESS_PENDING_KEY],$_SESSION['desktop_companion_session']);
+    unset($_SESSION[PORTAL_ACCESS_PENDING_KEY],$_SESSION['desktop_companion_session'],
+        $_SESSION['desktop_remembered'],$_SESSION['desktop_remembered_notice'],
+        $_SESSION['desktop_renewal'],$_SESSION['desktop_renewal_registered']);
     return $identity;
 }

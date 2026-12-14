@@ -418,6 +418,18 @@ function portal_identity_shape_valid(array $identity, int $now): bool
     return true;
 }
 
+/** Saved provider staff sessions require a direct answer, without the customer list fallback. */
+function portal_session_binding(PDO $pdo,array $identity,?callable $transport=null,?string &$accessState=null):?array
+{
+    if(!array_key_exists('desktop_remembered',$_SESSION)||!isset($identity['customer_access']))
+        return portal_identity_binding($pdo,$identity,$transport);
+    require_once __DIR__.'/portal_desktop_remembered.php';
+    if(!portal_desktop_remembered_staff_enabled())return null;
+    $accessState=portal_access_explicit_state($identity,$transport);
+    if($accessState==='unknown')throw new PortalIdentityUnavailableException('Customer access validation is temporarily unavailable.');
+    return $accessState==='current'?portal_access_selected_binding($pdo,$identity):null;
+}
+
 /**
  * @param callable(string,string):bool|null $revocationCheck
  * @return array{identity:array<string,mixed>,binding:array<string,mixed>}|null
@@ -427,6 +439,7 @@ function portal_authenticated_context(
     ?callable $revocationCheck = null,
     ?int $now = null,
     ?callable $accessTransport = null,
+    ?string &$accessState = null,
 ): ?array {
     portal_session_start();
     $identity = portal_local_identity($now);
@@ -457,7 +470,7 @@ function portal_authenticated_context(
         portal_destroy_session();
         return null;
     }
-    $binding = portal_identity_binding($pdo,$identity,$accessTransport);
+    $binding = portal_session_binding($pdo,$identity,$accessTransport,$accessState);
     if ($binding === null) {
         portal_destroy_session();
         return null;
@@ -497,7 +510,7 @@ function portal_stream_authenticated_context(PDO $pdo,string $originalSession): 
     try {
         if(portal_oidc_client()->isRevoked($identity['subject'],$identity['session_version']))return null;
     }catch(EightWestIdException $e){throw new PortalIdentityUnavailableException('Identity validation unavailable.',0,$e);}
-    $binding=portal_identity_binding($pdo,$identity);
+    $binding=portal_session_binding($pdo,$identity);
     if($binding!==null&&array_key_exists('desktop_remembered',$_SESSION)){
         require_once __DIR__.'/portal_desktop_remembered.php';
         if(!portal_desktop_remembered_session_live($pdo)){

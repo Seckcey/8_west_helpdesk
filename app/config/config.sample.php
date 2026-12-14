@@ -169,6 +169,11 @@ return [
         // sessions using a saved sign-in on their next request, including newly approved ones.
         // Defaults to true. Requires migration 043 and a seat from the desktop service.
         'desktop_remember_enabled' => true,
+        // Provider staff must opt in for each computer and have explicit access.
+        // Only true enables saving. The main switch above must also be on.
+        'desktop_remember_staff_enabled' => true,
+        'desktop_remember_staff_idle_days' => 30,
+        'desktop_remember_staff_max_days' => 180,
         // False keeps the current saved deadlines without signing anyone out.
         'desktop_remember_renew_enabled' => true,
         // Private persistent state outside the deploy tree, shared by workers.

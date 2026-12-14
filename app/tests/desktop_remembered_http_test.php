@@ -1,8 +1,9 @@
 <?php
 declare(strict_types=1);
 require __DIR__.'/desktop_remembered_fixture.php';
+require_once $runtime.'/lib/portal_render.php';
 remembered_copy(__DIR__.'/../public/assets',$runtime.'/public/assets');
-foreach(['desktop.php','desktop_authorize.php','logout.php','signed-out.php'] as $route)
+foreach(['desktop.php','desktop_authorize.php','logout.php','signed-out.php','clients.php','westy-computers.php'] as $route)
     copy(__DIR__.'/../public/portal/'.$route,$runtime.'/public/portal/'.$route);
 file_put_contents($runtime.'/config/config.php','<?php return '.var_export($config,true).';');
 $browser=bin2hex(random_bytes(16));$csrf=bin2hex(random_bytes(32));
@@ -172,5 +173,108 @@ try{
     $q=$pdo->prepare('SELECT state FROM portal_desktop_remembered WHERE id=?');$q->execute([$record]);
     remembered_check($status===200&&$pending($body,['ok'=>true,'ready'=>false,'resume'=>'no','kept'=>false])
         &&$q->fetchColumn()==='ended','T4 explicit end notice');
+    $staff=remembered_staff($context);
+    $target=remembered_staff($otherContext);
+    $config['portal_devices']=['enabled'=>true,'endpoint'=>PORTAL_DEVICES_ENDPOINT,'secret'=>bin2hex(random_bytes(32))];
+    $config['fixture_access']=$staff['customer_access'];
+    $config['fixture_seat']=bin2hex(random_bytes(32));
+    $pdo->prepare("INSERT INTO suite_customer_sync_bindings(tenant_id,customer_id,client_id,source_version,display_name,status,last_event_id,last_occurred_at,last_request_sha256)
+        VALUES(?,?,?,1,?,'active',?,UTC_TIMESTAMP(),?)")->execute([$target['tenant_id'],$target['customer_access']['customer_id'],
+        $target['client_id'],$otherContext['binding']['client_name'],sprintf('00000000-0000-4000-8000-%012d',100+$target['client_id']),bin2hex(random_bytes(32))]);
+    $settings=static function()use(&$config,$runtime){
+        file_put_contents($runtime.'/config/config.php','<?php return '.var_export($config,true).';');
+    };
+    $staffBrowser=static function()use($runtime,$staff,$csrf){
+        $id=bin2hex(random_bytes(16));
+        file_put_contents($runtime.'/sessions/sess_'.$id,PORTAL_SESSION_KEY.'|'.serialize($staff).PORTAL_CSRF_KEY.'|'.serialize($csrf));
+        return PORTAL_SESSION_NAME.'='.$id;
+    };
+    foreach(['automatic','disabled','unchecked','changed','seat','now_automatic','explicit'] as $case){
+        $config['fixture_pairing']=$target['customer_access'];
+        $config['fixture_automatic']=$case==='automatic';
+        $config['portal']['desktop_remember_staff_enabled']=$case!=='disabled';
+        $settings();
+        $browser=$staffBrowser();
+        [$pair,$handoff,$token,$session]=$start();
+        $route='/portal/desktop_authorize.php?handoff='.$handoff;
+        [$status,$body]=$http($route,$browser);
+        $offered=!in_array($case,['automatic','disabled'],true);
+        remembered_check($status===200&&str_contains($body,'name="remember"')===$offered
+            &&(!$offered||(preg_match('/<input[^>]+name="remember"[^>]*checked/',$body)===0
+                &&str_contains($body,'as you for '.portal_h($otherContext['binding']['client_name']).' without asking')))
+            &&!str_contains($body,$target['customer_access']['access']['reference']),'staff_switch_preview and box '.$case);
+        if($case==='changed')$config['fixture_pairing']['access']['generation']++;
+        if($case==='seat')$config['fixture_seat']=bin2hex(random_bytes(32));
+        if($case==='now_automatic')$config['fixture_automatic']=true;
+        $settings();
+        [$status]=$http($route,$browser,http_build_query(['csrf'=>$csrf]+($case==='unchecked'?[]:['remember'=>'1'])));
+        remembered_check($status===200,'ordinary staff approval '.$case);
+        [$status,$body,$headers]=$http('/portal/desktop.php',$session,json_encode(['handoff'=>$handoff,'companion_proof'=>remembered_proof($pair)]),
+            ['X-Portal-CSRF: '.$token]);
+        remembered_check($status===200&&json_decode($body,true)['ready']===true,'staff handoff completes '.$case);
+        if($case!=='explicit')remembered_check(!str_contains($headers,'safeharbor_westy_pc=')
+            &&!(int)$pdo->query("SELECT COUNT(*) FROM portal_desktop_remembered WHERE state='active'")->fetchColumn(),
+            'staff automatic or unmatched consent cannot save '.$case);
+    }
+    remembered_check(preg_match('/Set-Cookie: (safeharbor_westy_pc=([a-f0-9]{64}))/i',$headers,$m)
+        &&preg_match('/Set-Cookie: (safeharbor_portal=[^;]+)/i',$headers,$s),'staff explicit cookie');
+    $cookie=$m[1];$session=$s[1];
+    $q=$pdo->prepare('SELECT * FROM portal_desktop_remembered WHERE token_hash=?');
+    $q->execute([hash('sha256',$m[2])]);$saved=$q->fetch();
+    remembered_check((int)$saved['client_id']===$target['client_id']&&json_decode($saved['authority_json'],true)['customer_access']==$target['customer_access']
+        &&$saved['seat_hash']===hash('sha256',$config['fixture_seat']),'staff_explicit_saves_and_restores for previewed client only');
+    [$status,$body]=$http('/portal/westy-computers.php',$staffBrowser());
+    remembered_check($status===200&&str_contains($body,'You also stay signed in on 1 computer for other clients. Switch client to see them.')
+        &&!str_contains($body,$saved['device_name']),'staff other client count without computer name');
+    foreach(['staff_restart','staff_shutdown_start'] as $restart){
+        $oldPair=$pair;
+        $cookies=$cookie;
+        if($restart==='staff_restart'){
+            $file=$runtime.'/sessions/sess_'.explode('=',$session,2)[1];
+            $contents=preg_replace('/s:10:"expires_at";i:\d+;/','s:10:"expires_at";i:'.(time()-1).';',file_get_contents($file),1,$changed);
+            remembered_check($changed===1,'staff session lease elapsed');file_put_contents($file,$contents);
+            $cookies.='; '.$session;
+        }else{
+            $config['portal']['desktop_remember_staff_idle_days']=3;
+            $settings();
+        }
+        [$pair,$handoff,$token,$session]=$start($cookies);
+        $input=json_encode(['handoff'=>$handoff,'companion_proof'=>remembered_proof($pair),'resume'=>true]);
+        [$status,$body,$headers]=$http('/portal/desktop.php',$session.'; '.$cookie,$input,['X-Portal-CSRF: '.$token]);
+        remembered_check($status===200&&$pair!==$oldPair&&json_decode($body,true)['resume']==='done'
+            &&str_contains($headers,$cookie)&&preg_match('/Set-Cookie: (safeharbor_portal=[^;]+)/i',$headers,$s),$restart);
+        $session=$s[1];
+        if($restart==='staff_shutdown_start'){
+            $q->execute([hash('sha256',$m[2])]);$row=$q->fetch();
+            remembered_check($row['id']===$saved['id']&&$row['expires_at']<$saved['expires_at']
+                &&preg_match('/Set-Cookie: safeharbor_westy_pc=[^;]+;[^\r\n]*?expires=([^;]+)/i',$headers,$expiry)
+                &&strtotime($expiry[1])===strtotime($row['expires_at'].' UTC')
+                &&json_decode($row['authority_json'],true)['expires_at']===strtotime($expiry[1]),'staff cookie follows shorter deadline');
+        }
+        foreach([null,'generation=1'] as $post){
+            [$status,$body]=$http('/portal/clients.php',$session,$post);
+            remembered_check($status===403&&str_contains($body,'Open the portal in your browser to switch clients.'),
+                'staff_no_carry_over in Companion');
+        }
+        [$status,$body]=$http('/portal/westy-computers.php',$session);
+        remembered_check($status===200&&str_contains($body,'Westy stays signed in as you for '.portal_h($otherContext['binding']['client_name']))
+            &&str_contains($body,$saved['device_name'])&&str_contains($body,'This computer')&&!str_contains($body,'href="/portal/clients.php"')
+            &&str_contains($body,'href="/portal/westy-computers.php"'),'staff list after refused switch');
+    }
+    unset($config['fixture_pairing']);
+    foreach([true,false] as $automatic){
+        $config['fixture_automatic']=$automatic;
+        $settings();
+        [$pair,$handoff,$token,$session]=$start();
+        $browser=$staffBrowser();
+        $route='/portal/desktop_authorize.php?handoff='.$handoff;
+        [$status,$body]=$http($route,$browser);
+        remembered_check($status===200&&str_contains($body,'name="remember"')===(!$automatic),'fallback checks current explicit access');
+        remembered_check($http($route,$browser,http_build_query(['csrf'=>$csrf,'remember'=>'1']))[0]===200,'fallback connects');
+        [$status,$body,$headers]=$http('/portal/desktop.php',$session,json_encode(['handoff'=>$handoff,'companion_proof'=>remembered_proof($pair)]),
+            ['X-Portal-CSRF: '.$token]);
+        remembered_check($status===200&&json_decode($body,true)['ready']===true
+            &&str_contains($headers,'safeharbor_westy_pc=')===(!$automatic),'only explicit fallback can save');
+    }
     echo "PASS remembered desktop HTTP\n";
 }finally{proc_terminate($process);proc_close($process);}

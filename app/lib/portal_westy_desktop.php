@@ -78,6 +78,7 @@ function portal_desktop_request(array $context,string $action,array $input,?call
             'approval_changed','preferences_changed','terminal_upgrade_incomplete','desktop_upgrade_required','select_window_first','inventory_stale','review_changed'];
         $safe=array_merge($safe,portal_desktop_bind_refusals($action));
         if(in_array($action,['preview','bind'],true))$safe[]='customer_unavailable';
+        if(isset($context['identity']['customer_access'])&&in_array($action,['preview','bind'],true))$safe[]='customer_access_changed';
         // Only the endpoint's explicit, recognized 4xx refusal proves this
         // request was rejected. Network loss, malformed data and 5xx do not.
         $rejected=is_array($data)&&($data['ok']??null)===false&&in_array($reason,$safe,true)

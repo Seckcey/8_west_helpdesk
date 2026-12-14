@@ -36,6 +36,8 @@ try {
         $context = $fresh;
     }
     $computers = portal_desktop_remembered_list($pdo, $context);
+    $staff = isset($context['identity']['customer_access']);
+    $otherCount = $staff ? portal_desktop_remembered_other_count($pdo, $context) : 0;
     if ($method === 'POST') {
         if ($result === null) {
             foreach ($computers as $computer) {
@@ -59,7 +61,11 @@ try {
 <main class="portal-devices portal-computer-access">
   <header class="portal-devices-heading">
     <div><h1>Where Westy is signed in</h1>
-      <?php if ($computers): ?>
+      <?php if ($staff): ?>
+      <p>Westy stays signed in as you for <?= portal_h($context['binding']['client_name']) ?> on these computers. Sign out any that isn't your own computer.</p>
+      <?php if ($otherCount): ?>
+      <p>You also stay signed in on <?= $otherCount ?> <?= $otherCount === 1 ? 'computer' : 'computers' ?> for other clients. Switch client to see them.</p>
+      <?php endif; elseif ($computers): ?>
       <p>Westy stays signed in on these computers. Sign out any you don't use or don't recognize.</p>
       <?php endif; ?>
     </div>
@@ -68,7 +74,7 @@ try {
   <?php if ($error !== null): ?><p class="portal-device-notice portal-device-details" role="alert"><?= portal_h($error) ?></p><?php endif; ?>
   <?php if ($notice !== null): ?><p class="portal-device-notice portal-device-details<?= $noticeSuccess ? ' is-success' : '' ?>" role="status"><?= portal_h($notice) ?></p><?php endif; ?>
   <?php if (!$computers): ?>
-    <p class="portal-device-empty">Westy isn't staying signed in on any computer.</p>
+    <p class="portal-device-empty">Westy isn't staying signed in on any computer<?= $staff ? ' for this client' : '' ?>.</p>
   <?php else: ?>
     <section class="portal-device-links portal-westy-computers" aria-label="Computers">
       <?php foreach ($computers as $computer): ?>
@@ -81,8 +87,8 @@ try {
             <div><?= $computer['last_used_at'] === null ? 'Not opened since' : 'Last opened ' . portal_h(portal_format_utc($computer['last_used_at'])) ?></div>
             <div>Stays signed in until <?= portal_h(portal_format_utc($computer['expires_at'])) ?></div>
             <?php if (portal_desktop_remembered_renews()):
-                $limit = portal_desktop_remembered_limit($computer['created_at']);
-                if (!portal_desktop_remembered_can_move(strtotime($computer['expires_at'] . ' UTC'), $limit)): ?>
+                $limit = portal_desktop_remembered_limit($computer['created_at'], $staff);
+                if (!portal_desktop_remembered_can_move(strtotime($computer['expires_at'] . ' UTC'), $limit, $staff)): ?>
               <div>Westy will ask for a sign-in then.</div>
             <?php else: ?>
               <div>Each time Westy starts there, this moves later, up to <?= portal_h(portal_format_utc(gmdate('Y-m-d H:i:s', $limit))) ?>.</div>

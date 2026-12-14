@@ -432,5 +432,163 @@ try{
     unset($_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]);
     $pdo->exec('DROP TRIGGER test_forget');
 }
+$staff=remembered_staff($context);
+$staffContext=['identity'=>$staff,'binding'=>$context['binding']];
+$config['fixture_access']=$access=$staff['customer_access'];
+$config['fixture_seat']=bin2hex(random_bytes(32));
+$config['portal_devices']=['enabled'=>true,'endpoint'=>PORTAL_DEVICES_ENDPOINT,'secret'=>bin2hex(random_bytes(32))];
+$staffRestore=static function()use($staff,$access):array{
+    $saved=remembered_new($staff);
+    remembered_check(remembered_try($saved)==='done'&&$_SESSION['desktop_remembered']['id']===$saved['id']
+        &&portal_local_identity()['customer_access']==$access&&portal_desktop_renewal_proof(portal_local_identity())!==null
+        &&(int)remembered_row($saved)['use_count']===1,'staff saved sign-in restores before change');
+    return $saved;
+};
+$saved=$staffRestore();
+remembered_feed([$staff['subject']=>$staff['session_version']],[$staff['subject']=>'account_disabled']);
+remembered_check(portal_authenticated_context($pdo)===null&&portal_local_identity()===null,'staff_open_window_ends on suspension');
+remembered_check(remembered_try($saved)==='no'&&remembered_ended($saved,'id_changed')&&portal_local_identity()===null,
+    'staff_suspended_ends_at_restore');
+remembered_feed([$staff['subject']=>$staff['session_version']]);
+$saved=$staffRestore();
+$checks=0;
+remembered_check(remembered_try($saved,$changed)==='reconnect'&&remembered_ended($saved,'id_changed')
+    &&portal_local_identity()===null,'staff suspension during restore ends the same record');
+foreach(['customer_access_unavailable','customer_access_changed','customer_unavailable'] as $reason){
+    $saved=$staffRestore();
+    $GLOBALS['fixture_resolve']=$refuse(403,$reason);
+    remembered_check(portal_authenticated_context($pdo)===null&&portal_local_identity()===null,'staff_open_window_ends on removal');
+    remembered_check(remembered_try($saved)==='no'&&remembered_ended($saved,'access_ended')&&portal_local_identity()===null,
+        'staff_grant_removed_ends_at_restore '.$reason);
+    unset($GLOBALS['fixture_resolve']);
+}
+foreach(['generation','role','automatic','reference','identity_role','identity_tenant_slug','provider_slug'] as $change){
+    $saved=$staffRestore();
+    if($change==='generation')$config['fixture_access']['access']['generation']++;
+    if($change==='role')$config['fixture_access']['role']='client_admin';
+    if($change==='reference')$config['fixture_access']['access']['reference']=bin2hex(random_bytes(16));
+    if($change==='identity_role')$config['fixture_access']['access']['identity_role']='admin';
+    if($change==='identity_tenant_slug')$config['fixture_access']['access']['identity_tenant_slug']='changed';
+    if($change==='provider_slug')$config['fixture_access']['provider_slug']='changed';
+    if($change==='automatic')$config['fixture_automatic']=true;
+    remembered_check(portal_authenticated_context($pdo)===null&&remembered_try($saved)==='no'
+        &&remembered_ended($saved,'access_ended')&&portal_local_identity()===null,'staff access change ends '.$change);
+    $config['fixture_access']=$access;unset($config['fixture_automatic']);
+}
+foreach([$refuse(503,'customer_access_unavailable'),$offline,$refuse(403,'identity_unavailable'),$refuse(403,'other'),
+    static fn()=>['status'=>403,'body'=>'{'],static fn()=>['status'=>200,'body'=>'{}'],
+    static fn()=>['status'=>200,'body'=>json_encode(['ok'=>true,'contract'=>PORTAL_DEVICES_CONTEXT,
+        'result'=>['item'=>$access,'automatic'=>'false']])]] as $failure){
+    $saved=$staffRestore();
+    $GLOBALS['fixture_resolve']=$failure;
+    try{portal_authenticated_context($pdo);throw new RuntimeException('unavailable access accepted');}
+    catch(PortalIdentityUnavailableException){}
+    remembered_check(portal_local_identity()!==null,'temporary failure preserves open session');
+    [$id,$proof]=remembered_pair();
+    $shorten->execute([$id]);
+    remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'],null,null,$kept,$wait)==='later'
+        &&$wait===15&&$lifetime($id)===1500&&remembered_row($saved)['state']==='active'&&portal_local_identity()===null,
+        'staff_service_down_keeps_record');
+    unset($GLOBALS['fixture_resolve']);
+    remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'])==='done','same staff handoff recovers');
+}
+foreach([403,503] as $status){
+    $saved=$staffRestore();
+    $checks=0;
+    $late=static function()use(&$checks,$status,$refuse,$access):bool{
+        if(++$checks===2){
+            $GLOBALS['fixture_resolve']=static function()use($status,$refuse,$access){
+                $GLOBALS['fixture_resolve']=static function()use($status,$refuse){
+                    unset($GLOBALS['fixture_resolve']);
+                    return $refuse($status,'customer_access_changed')();
+                };
+                return ['status'=>200,'body'=>json_encode(['contract'=>PORTAL_DEVICES_CONTEXT,'ok'=>true,
+                    'result'=>['item'=>$access,'automatic'=>false]])];
+            };
+        }
+        return false;
+    };
+    $offset=strlen(file_get_contents($runtime.'/actions'));
+    remembered_check(remembered_try($saved,$late)==='reconnect'&&portal_local_identity()===null
+        &&substr(file_get_contents($runtime.'/actions'),$offset)==="preview\nbind\nsign_out\n"
+        &&($status===403?remembered_ended($saved,'access_ended'):remembered_row($saved)['state']==='active'),
+        'staff_revoked_between_checks or unavailable '.$status);
+}
+foreach(['preview','bind'] as $reject){
+    $saved=$staffRestore();
+    $rejectAccess=static function($body,$headers)use($reject,$refuse){
+        return json_decode($body,true)['action']===$reject?$refuse(403,'customer_access_changed')():portal_desktop_transport($body,$headers);
+    };
+    remembered_check(remembered_try($saved,null,$rejectAccess)==='no'&&remembered_ended($saved,'customer_access_changed'),
+        'explicit desktop refusal during '.$reject);
+}
+$saved=$staffRestore();
+$config['portal']['desktop_remember_staff_enabled']=false;
+remembered_check(portal_authenticated_context($pdo)===null&&remembered_try($saved)==='no'
+    &&remembered_row($saved)['state']==='active','staff switch ends open window and prevents restore without deletion');
+unset($config['portal']['desktop_remember_staff_enabled']);
+remembered_check(remembered_try($saved)==='done','staff switch allows restore again');
+$_SESSION['desktop_renewal_registered']='fixture';
+portal_access_install(portal_access_principal($staff),$context['binding'],$access);
+foreach(['desktop_remembered','desktop_remembered_notice','desktop_companion_session','desktop_renewal','desktop_renewal_registered'] as $key)
+    remembered_check(!isset($_SESSION[$key]),'staff_no_carry_over '.$key);
+
+$direct=remembered_new();
+remembered_check(remembered_ended($saved,'replaced'),'staff_seat_one_client direct replaces staff');
+$saved=remembered_new($staff);
+remembered_check(remembered_ended($direct,'replaced'),'staff replaces direct on seat');
+$changedStaff=$staff;
+$changedStaff['customer_access']['access']['reference']=bin2hex(random_bytes(16));
+$replacement=remembered_new($changedStaff);
+remembered_check(remembered_ended($saved,'replaced'),'other explicit access replaces saved sign-in');
+$replacement2=remembered_new(array_replace($changedStaff,['subject'=>'t2u3']));
+remembered_check(remembered_ended($replacement,'replaced'),'different staff subject replaces saved sign-in');
+
+$saved=$staffRestore();
+$config['portal']['desktop_remember_staff_idle_days']=4;
+$config['portal']['desktop_remember_staff_max_days']=7;
+$start=time();
+remembered_check(remembered_try($saved)==='done','staff_limits_shortened restore');
+$row=remembered_row($saved);
+$deadline=strtotime($row['expires_at'].' UTC');
+remembered_check($deadline>=$start+4*86400&&$deadline<=time()+4*86400
+    &&portal_desktop_remembered_authority($row)['expires_at']===$deadline&&$_SESSION['desktop_remembered']['expires_at']===$deadline
+    &&portal_desktop_remembered_limits(false)===[2592000,15552000],'shortened authority, session and unchanged customer limits');
+$pdo->prepare('UPDATE portal_desktop_remembered SET created_at=UTC_TIMESTAMP()-INTERVAL 6 DAY WHERE id=?')->execute([$saved['id']]);
+remembered_check(remembered_try($saved)==='done'&&$_SESSION['desktop_remembered']['expires_at']===strtotime(remembered_row($saved)['created_at'].' UTC')+7*86400,
+    'shortened maximum clamps renewal');
+$config['portal']['desktop_remember_staff_max_days']=5;
+remembered_check(portal_authenticated_context($pdo)===null,'shortened maximum ends open window');
+portal_desktop_remembered_prune($pdo);
+remembered_check(remembered_ended($saved,'expired'),'shortened maximum expires at cleanup');
+unset($config['portal']['desktop_remember_staff_idle_days'],$config['portal']['desktop_remember_staff_max_days']);
+$saved=$staffRestore();
+$pdo->prepare('UPDATE portal_desktop_remembered SET created_at=UTC_TIMESTAMP()-INTERVAL 3 DAY,last_used_at=UTC_TIMESTAMP()-INTERVAL 2 DAY WHERE id=?')->execute([$saved['id']]);
+$config['portal']['desktop_remember_staff_idle_days']=1;
+remembered_check(portal_desktop_remembered_renewed(['created_at'=>gmdate('Y-m-d H:i:s',$start)],
+    array_replace($staff,['expires_at'=>$start+86400]),$start+60)['expires_at']===$start+60+86400,
+    'a one-day staff idle limit can renew before it expires');
+remembered_check(portal_authenticated_context($pdo)===null&&remembered_try($saved)==='no'&&remembered_ended($saved,'expired'),
+    'shortened idle limit ends open window and restore');
+unset($config['portal']['desktop_remember_staff_idle_days']);
+
+$saved=$staffRestore();
+$running=session_id();session_write_close();session_id('');portal_session_start();
+$config['fixture_seat']=bin2hex(random_bytes(32));
+$direct=remembered_new();
+$config['fixture_seat']=bin2hex(random_bytes(32));
+$foreign=remembered_new(array_replace($staff,['subject'=>'t2u3']));
+$config['fixture_seat']=bin2hex(random_bytes(32));
+$other=remembered_new(remembered_staff($otherContext));
+$list=portal_desktop_remembered_list($pdo,$staffContext);
+remembered_check(array_column($list,'id')===[$saved['id']]&&portal_desktop_remembered_other_count($pdo,$staffContext)===1,
+    'staff_list_own_only by client, person and kind');
+foreach([$other,$direct,$foreign] as $outside)
+    remembered_check(portal_desktop_remembered_sign_out($pdo,$staffContext,portal_desktop_remembered_reference($outside['id']))===null
+        &&remembered_row($outside)['state']==='active','staff cannot end a sign-in outside current scope');
+remembered_check(portal_desktop_remembered_sign_out($pdo,$staffContext,$list[0]['reference'])['connection_ended']
+    &&remembered_ended($saved,'signed_out_remote'),'staff remote sign-out');
+portal_destroy_session();session_id($running);portal_session_start();
+remembered_check(portal_local_identity()!==null&&portal_authenticated_context($pdo)===null,'staff_open_window_ends after remote sign-out');
 portal_destroy_session();
 echo "PASS remembered desktop MySQL\n";
