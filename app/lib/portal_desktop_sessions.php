@@ -254,8 +254,8 @@ function portal_desktop_handoff_approve(PDO $pdo,array $context,string $id,bool 
     $state=portal_desktop_bind($pdo,$context,$row['pairing_id']);
     $identity=$context['identity'];
     $staff=array_key_exists('customer_access',$identity);
-    $lifetime=min(portal_desktop_remembered_limits($staff));
-    $envelope=portal_desktop_handoff_envelope($identity,time(),$webOnly,$lifetime);
+    $now=time();
+    $envelope=portal_desktop_handoff_envelope($identity,$now,$webOnly);
     $seat=$state['seat']??null;
     $preview=$_SESSION['desktop_remember_preview']??null;
     if(($preview['handoff']??null)===$id)unset($_SESSION['desktop_remember_preview']);
@@ -264,12 +264,13 @@ function portal_desktop_handoff_approve(PDO $pdo,array $context,string $id,bool 
             &&(!$staff||($preview['access']??null)===portal_desktop_preview_access($identity))))
         &&portal_desktop_remembered_enabled($pdo)){
         $envelope['remember']=true;$envelope['seat']=$seat;
+        if($staff)$envelope['saved_expires_at']=$now+min(portal_desktop_remembered_limits(true));
         $envelope['device_name']=is_string($state['device_name']??null)?utf8_clean($state['device_name']):($preview['name']??'');
     }
     $pdo->prepare("UPDATE portal_desktop_handoffs SET state='approved',identity_json=? WHERE handoff_id=? AND state='pending' AND expires_at>UTC_TIMESTAMP()")
         ->execute([json_encode($envelope,JSON_THROW_ON_ERROR),$id]);
 }
-function portal_desktop_handoff_envelope(array $original,int $now,bool $webOnly=false,int $lifetime=PORTAL_DESKTOP_AUTHORITY_SECONDS):array
+function portal_desktop_handoff_envelope(array $original,int $now,bool $webOnly=false):array
 {
     // MSP staff through automatic access keep the web sign-in's own deadline even in the real
     // Companion: they often sign in on a client's shared PC (coordinator ruling, 2026-11-16).
@@ -281,7 +282,7 @@ function portal_desktop_handoff_envelope(array $original,int $now,bool $webOnly=
     // new pairing. The current pairing keeps its deadline and rechecks revocation on each 30-minute lease.
     // Only the Companion window that holds this pairing's proof receives it (portal_desktop_handoff_take);
     // a browser that merely knows the pairing id keeps the web sign-in's own deadline, web_authority.
-    $authority=$original;$authority['expires_at']=$now+$lifetime;
+    $authority=$original;$authority['expires_at']=$now+PORTAL_DESKTOP_AUTHORITY_SECONDS;
     $identity=$authority;$identity['expires_at']=$now+1800;
     return ['version'=>1,'identity'=>$identity,'authority'=>$authority,'web_authority'=>$original];
 }
@@ -439,7 +440,10 @@ function portal_desktop_handoff_take(PDO $pdo,string $id,?callable $revocationCh
                     portal_desktop_remembered_forget($pdo,$cookie);
                 }
                 if($attempt===0&&$remember&&portal_desktop_remembered_enabled($pdo)){
-                    $saved=portal_desktop_remembered_create($pdo,$envelope['authority'],$envelope['seat'],$row['pairing_id'],$envelope['device_name']??'');
+                    $authority=$envelope['authority'];
+                    if(isset($identity['customer_access'],$envelope['saved_expires_at']))
+                        $authority['expires_at']=min($authority['expires_at'],$envelope['saved_expires_at']);
+                    $saved=portal_desktop_remembered_create($pdo,$authority,$envelope['seat'],$row['pairing_id'],$envelope['device_name']??'');
                 }
                 if(!$pdo->inTransaction())throw new PortalDesktopException('storage');
                 break;
@@ -459,6 +463,8 @@ function portal_desktop_handoff_take(PDO $pdo,string $id,?callable $revocationCh
         $pdo->commit();
         $_SESSION['desktop_handoff_completed']=$completed;
         if($saved!==null){
+            // A declined or failed save keeps the ordinary explicit access deadline.
+            if(isset($identity['customer_access']))$_SESSION['desktop_renewal']['identity']['expires_at']=$saved['expires_at'];
             $_SESSION['desktop_remembered']=['id'=>$saved['id'],'expires_at'=>$saved['expires_at'],'limit'=>$saved['limit']];
             portal_desktop_remembered_cookie($saved['token'],$saved['expires_at']);
         }elseif($companion&&$cookie!==null){

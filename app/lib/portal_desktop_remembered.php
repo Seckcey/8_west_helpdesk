@@ -41,8 +41,10 @@ function portal_desktop_remembered_staff_enabled():bool
 function portal_desktop_remembered_limits(bool $staff):array
 {
     if(!$staff)return [PORTAL_DESKTOP_AUTHORITY_SECONDS,PORTAL_DESKTOP_REMEMBERED_MAX_SECONDS];
-    return [max(1,min(30,(int)cfg('portal.desktop_remember_staff_idle_days',30)))*86400,
-        max(1,min(180,(int)cfg('portal.desktop_remember_staff_max_days',180)))*86400];
+    $idle=cfg('portal.desktop_remember_staff_idle_days');
+    $max=cfg('portal.desktop_remember_staff_max_days');
+    return [max(1,min(30,is_int($idle)?$idle:30))*86400,
+        max(1,min(180,is_int($max)?$max:180))*86400];
 }
 
 function portal_desktop_remembered_limit(string $createdAt,bool $staff=false):int

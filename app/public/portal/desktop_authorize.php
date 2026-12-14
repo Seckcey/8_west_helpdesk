@@ -17,7 +17,7 @@ try{
         $remember=($_POST['remember']??null)==='1'&&($_SESSION['desktop_remember_preview']['handoff']??null)===$id;
         $webOnly=false;
         if(array_key_exists('customer_access',$context['identity'])){
-            if(isset($_SESSION['desktop_companion_session'])||array_key_exists('desktop_remembered',$_SESSION))
+            if(array_key_exists('desktop_remembered',$_SESSION))
                 throw new PortalDesktopException('sign_in',403);
             $selected=portal_access_select_for_pairing(db(),$context['identity'],portal_desktop_handoff_pairing(db(),$id));
             if($selected!==null){

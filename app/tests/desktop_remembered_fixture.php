@@ -63,6 +63,9 @@ function portal_devices_transport(string $endpoint,string $body,array $headers):
 {
     $request=json_decode($body,true);
     $item=cfg('fixture_access');
+    if($request['action']==='access_list'&&($_SERVER['SCRIPT_NAME']??'')==='/portal/clients.php')
+        return ['status'=>200,'body'=>json_encode(['contract'=>PORTAL_DEVICES_CONTEXT,
+        'ok'=>true,'result'=>['items'=>[$item]]])];
     if($request['action']==='staff_pairing_scope'){
         $item=cfg('fixture_pairing');
         if(!$item)return ['status'=>403,'body'=>json_encode(['ok'=>false,'reason'=>'customer_access_unavailable'])];

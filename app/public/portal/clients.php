@@ -10,7 +10,7 @@ try {
         header('Allow: GET, POST');portal_render_error(405,'Method not allowed','Open the customer selection page.');exit;
     }
     portal_session_start();
-    if(isset($_SESSION['desktop_companion_session'])||array_key_exists('desktop_remembered',$_SESSION)){
+    if(array_key_exists('desktop_remembered',$_SESSION)){
         portal_render_error(403,'Switch client','Open the portal in your browser to switch clients.');exit;
     }
     $pending=$_SESSION[PORTAL_ACCESS_PENDING_KEY]??null;

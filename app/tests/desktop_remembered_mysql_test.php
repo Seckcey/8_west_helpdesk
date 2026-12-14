@@ -590,5 +590,28 @@ remembered_check(portal_desktop_remembered_sign_out($pdo,$staffContext,$list[0][
     &&remembered_ended($saved,'signed_out_remote'),'staff remote sign-out');
 portal_destroy_session();session_id($running);portal_session_start();
 remembered_check(portal_local_identity()!==null&&portal_authenticated_context($pdo)===null,'staff_open_window_ends after remote sign-out');
+
+$config['portal']['desktop_remember_staff_idle_days']=4;
+foreach(['unchecked','disabled_after_approval','saved'] as $case){
+    [$id,$proof]=remembered_pair();
+    $_SESSION['desktop_remember_preview']=['handoff'=>$id,'seat_hash'=>hash('sha256',cfg('fixture_seat')),
+        'access'=>portal_desktop_preview_access($staff)];
+    $before=time();
+    portal_desktop_handoff_approve($pdo,$staffContext,$id,false,$case!=='unchecked',true);
+    $config['portal']['desktop_remember_staff_enabled']=$case!=='disabled_after_approval';
+    remembered_check(portal_desktop_handoff_take($pdo,$id,null,null,$proof),'staff take '.$case);
+    $deadline=portal_desktop_renewal_proof(portal_local_identity())['identity']['expires_at'];
+    $duration=($case==='saved'?4:30)*86400;
+    remembered_check(isset($_SESSION['desktop_remembered'])===($case==='saved')
+        &&$deadline>=$before+$duration&&$deadline<=time()+$duration,'staff lifetime '.$case);
+    unset($config['portal']['desktop_remember_staff_enabled']);
+}
+$stream=session_id();
+remembered_check(portal_stream_authenticated_context($pdo,$stream)['identity']['customer_access']==$access,
+    'saved staff stream accepts current explicit access');
+$GLOBALS['fixture_resolve']=$refuse(403,'customer_access_unavailable');
+remembered_check(portal_stream_authenticated_context($pdo,$stream)===null,'same staff stream refuses removed access');
+unset($GLOBALS['fixture_resolve']);
+portal_session_start();
 portal_destroy_session();
 echo "PASS remembered desktop MySQL\n";

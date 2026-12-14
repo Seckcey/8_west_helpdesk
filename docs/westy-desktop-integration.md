@@ -64,7 +64,9 @@ service refusal, including a service authentication error, preserves the record.
 For provider staff, Westy checks explicit access before preview and again
 after binding, before completing sign-in. An account revocation, a change to
 the selected access or a confirmed withdrawal ends the saved sign-in at
-restore. A timeout, an unavailable identity service or a malformed reply
+restore. If a provider's service is suspended, saved sign-ins for its staff
+end at the next restore and staff must sign in again when service resumes.
+A timeout, an unavailable identity service or a malformed reply
 preserves the record without granting access. If the final check fails,
 Westy discards the new session and tries to disconnect the pairing. Open
 windows recheck identity and explicit access on each request.
@@ -163,7 +165,8 @@ provider staff in the identity service.
 
 `portal.desktop_remember_staff_idle_days` defaults to 30 (range 1–30).
 `portal.desktop_remember_staff_max_days` defaults to 180 (range 1–180).
-Values are clamped to those ranges. The earlier deadline applies, measured
+These limits apply only to saved staff sign-ins. Non-integer settings use
+the defaults, and integers are clamped to those ranges. The earlier deadline applies, measured
 from the last successful restore or approval for idle time and from the
 original approval for the maximum. Shorter limits apply to existing staff
 records on restore, at the next request in an open window and during cleanup.

@@ -24,6 +24,10 @@ foreach(['portal.desktop_remember_enabled','portal.desktop_remember_staff_enable
 }
 $settings=[];
 words_check(portal_desktop_remembered_limits(true)===[30*86400,180*86400],'staff limits');
+foreach([null,false,true,'4','invalid',2.5,[]] as $invalid){
+    $settings=['portal.desktop_remember_staff_idle_days'=>$invalid,'portal.desktop_remember_staff_max_days'=>$invalid];
+    words_check(portal_desktop_remembered_limits(true)===[30*86400,180*86400],'non-integer staff limits use defaults');
+}
 $settings=['portal.desktop_remember_staff_idle_days'=>0,'portal.desktop_remember_staff_max_days'=>181];
 words_check(portal_desktop_remembered_limits(true)===[86400,180*86400],'staff limits bounded');
 $settings=['portal.desktop_remember_staff_idle_days'=>5,'portal.desktop_remember_staff_max_days'=>20];

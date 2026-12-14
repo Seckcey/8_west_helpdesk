@@ -61,12 +61,13 @@ try {
 <main class="portal-devices portal-computer-access">
   <header class="portal-devices-heading">
     <div><h1>Where Westy is signed in</h1>
-      <?php if ($staff): ?>
-      <p>Westy stays signed in as you for <?= portal_h($context['binding']['client_name']) ?> on these computers. Sign out any that isn't your own computer.</p>
-      <?php if ($otherCount): ?>
-      <p>You also stay signed in on <?= $otherCount ?> <?= $otherCount === 1 ? 'computer' : 'computers' ?> for other clients. Switch client to see them.</p>
-      <?php endif; elseif ($computers): ?>
+      <?php if ($staff && $computers): ?>
+      <p>Westy stays signed in as you for <?= portal_h($context['binding']['client_name']) ?> on these computers. Sign out of any computer that isn't your own.</p>
+      <?php elseif ($computers): ?>
       <p>Westy stays signed in on these computers. Sign out any you don't use or don't recognize.</p>
+      <?php endif; ?>
+      <?php if ($otherCount): ?>
+      <p>You also stay signed in on <?= $otherCount ?> <?= $otherCount === 1 ? 'computer' : 'computers' ?> for other clients. <?= isset($_SESSION['desktop_companion_session']) ? 'Open the portal in your browser and switch client to see them.' : 'Switch client to see them.' ?></p>
       <?php endif; ?>
     </div>
     <div class="portal-devices-actions"><?php portal_westy_button(); ?></div>

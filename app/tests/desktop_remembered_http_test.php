@@ -195,6 +195,11 @@ try{
         $config['portal']['desktop_remember_staff_enabled']=$case!=='disabled';
         $settings();
         $browser=$staffBrowser();
+        if($case==='unchecked'){
+            remembered_check($http('/portal/desktop.php?pair='.bin2hex(random_bytes(16)),$browser)[0]===200,'browser attaches a pairing');
+            [$status,$body]=$http('/portal/clients.php',$browser);
+            remembered_check($status===200&&str_contains($body,'Continue with this client'),'pairing alone allows client selection');
+        }
         [$pair,$handoff,$token,$session]=$start();
         $route='/portal/desktop_authorize.php?handoff='.$handoff;
         [$status,$body]=$http($route,$browser);
@@ -223,9 +228,23 @@ try{
     $q->execute([hash('sha256',$m[2])]);$saved=$q->fetch();
     remembered_check((int)$saved['client_id']===$target['client_id']&&json_decode($saved['authority_json'],true)['customer_access']==$target['customer_access']
         &&$saved['seat_hash']===hash('sha256',$config['fixture_seat']),'staff_explicit_saves_and_restores for previewed client only');
-    [$status,$body]=$http('/portal/westy-computers.php',$staffBrowser());
+    $browser=$staffBrowser();
+    [$status,$body]=$http('/portal/westy-computers.php',$browser);
     remembered_check($status===200&&str_contains($body,'You also stay signed in on 1 computer for other clients. Switch client to see them.')
         &&!str_contains($body,$saved['device_name']),'staff other client count without computer name');
+    remembered_check(str_contains($body,"Westy isn't staying signed in on any computer for this client.")
+        &&!str_contains($body,'Westy stays signed in as you for'),'empty staff list has no sign-out instructions');
+    remembered_check($http('/portal/desktop.php?pair='.bin2hex(random_bytes(16)),$browser)[0]===200,'attach without saving');
+    [$status,$body]=$http('/portal/westy-computers.php',$browser);
+    remembered_check($status===200&&str_contains($body,'You also stay signed in on 1 computer for other clients. Open the portal in your browser and switch client to see them.')
+        &&!str_contains($body,$saved['device_name']),'Companion directs staff to switch in a browser');
+    [,$pendingId]=$start();
+    $route='/portal/desktop_authorize.php?handoff='.$pendingId;
+    [$status,$body]=$http($route,$session);
+    remembered_check($status===200&&preg_match('/name="csrf" value="([a-f0-9]{64})"/',$body,$field),'saved staff approval form');
+    $form=http_build_query(['csrf'=>$field[1]]);
+    remembered_check($http($route,$session,$form)[0]===403,'saved staff session cannot approve another handoff');
+    remembered_check($http($route,$browser,http_build_query(['csrf'=>$csrf]))[0]===200,'pairing alone allows the same Connect');
     foreach(['staff_restart','staff_shutdown_start'] as $restart){
         $oldPair=$pair;
         $cookies=$cookie;
@@ -258,10 +277,12 @@ try{
         }
         [$status,$body]=$http('/portal/westy-computers.php',$session);
         remembered_check($status===200&&str_contains($body,'Westy stays signed in as you for '.portal_h($otherContext['binding']['client_name']))
+            &&str_contains($body,"Sign out of any computer that isn't your own.")
             &&str_contains($body,$saved['device_name'])&&str_contains($body,'This computer')&&!str_contains($body,'href="/portal/clients.php"')
             &&str_contains($body,'href="/portal/westy-computers.php"'),'staff list after refused switch');
     }
     unset($config['fixture_pairing']);
+    $config['fixture_seat']=bin2hex(random_bytes(32));
     foreach([true,false] as $automatic){
         $config['fixture_automatic']=$automatic;
         $settings();
@@ -276,5 +297,9 @@ try{
         remembered_check($status===200&&json_decode($body,true)['ready']===true
             &&str_contains($headers,'safeharbor_westy_pc=')===(!$automatic),'only explicit fallback can save');
     }
+    [$status,$body]=$http('/portal/westy-computers.php',$staffBrowser());
+    remembered_check($status===200&&str_contains($body,"Sign out of any computer that isn't your own.")
+        &&str_contains($body,'You also stay signed in on 1 computer for other clients. Switch client to see them.'),
+        'populated staff list retains other client count');
     echo "PASS remembered desktop HTTP\n";
 }finally{proc_terminate($process);proc_close($process);}
