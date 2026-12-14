@@ -264,10 +264,20 @@ function portal_desktop_remembered_refuse(PDO $pdo,array $row,?bool &$kept,strin
     return $result;
 }
 
-function portal_desktop_remembered_resume(PDO $pdo,string $handoff,mixed $proof,mixed $cookie,
-    ?callable $revocationCheck=null,?callable $transport=null,?bool &$kept=null):string
+function portal_desktop_remembered_extend(PDO $pdo,string $handoff,int $id,string $cookie):void
 {
-    $kept=null;
+    $q=$pdo->prepare("UPDATE portal_desktop_handoffs SET expires_at=LEAST(created_at+INTERVAL 25 MINUTE,
+        GREATEST(expires_at,UTC_TIMESTAMP()+INTERVAL 5 MINUTE))
+        WHERE handoff_id=? AND browser_session_hash=? AND state='pending' AND expires_at>UTC_TIMESTAMP()
+        AND EXISTS (SELECT 1 FROM portal_desktop_remembered WHERE id=? AND token_hash=?
+            AND state='active' AND expires_at>UTC_TIMESTAMP())");
+    $q->execute([$handoff,hash('sha256',session_id()),$id,hash('sha256',$cookie)]);
+}
+
+function portal_desktop_remembered_resume(PDO $pdo,string $handoff,mixed $proof,mixed $cookie,
+    ?callable $revocationCheck=null,?callable $transport=null,?bool &$kept=null,?int &$wait=null):string
+{
+    $kept=null;$wait=null;
     if(!portal_desktop_remembered_hex($cookie)||!portal_desktop_id($handoff)
         ||($_SERVER['HTTP_SEC_FETCH_SITE']??'same-origin')!=='same-origin'
         ||!portal_desktop_remembered_enabled($pdo)||session_status()!==PHP_SESSION_ACTIVE
@@ -300,7 +310,9 @@ function portal_desktop_remembered_resume(PDO $pdo,string $handoff,mixed $proof,
         if($row['expired']||strtotime($row['expires_at'].' UTC')<=time())
             return portal_desktop_remembered_refuse($pdo,$row,$kept,'expired',true);
         if(!$row['new_window']&&(int)$row['attempt_count']>=12){
-            return portal_desktop_remembered_refuse($pdo,$row,$kept,'rate_limit');
+            portal_desktop_remembered_extend($pdo,$handoff,$id,$cookie);
+            $result=portal_desktop_remembered_refuse($pdo,$row,$kept,'rate_limit');
+            $wait=60;return $result;
         }
         $pdo->prepare($row['new_window']
             ?'UPDATE portal_desktop_remembered SET attempt_count=1,attempt_window_at=UTC_TIMESTAMP() WHERE id=?'
@@ -382,10 +394,12 @@ function portal_desktop_remembered_resume(PDO $pdo,string $handoff,mixed $proof,
         try{
             if($pdo->inTransaction())$pdo->rollBack();
             if($installed||$bound)return 'reconnect';
+            if(isset($id))portal_desktop_remembered_extend($pdo,$handoff,$id,$cookie);
             $q=$pdo->prepare("SELECT 1 FROM portal_desktop_handoffs WHERE handoff_id=? AND browser_session_hash=?
                 AND state='pending' AND expires_at>UTC_TIMESTAMP()");
             $q->execute([$handoff,hash('sha256',session_id())]);
-            return $q->fetchColumn()?'later':'reconnect';
+            if(!$q->fetchColumn())return 'reconnect';
+            $wait=15;return 'later';
         }catch(Throwable){return 'reconnect';}
     }finally{
         if($bound){

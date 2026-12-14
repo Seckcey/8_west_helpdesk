@@ -232,6 +232,13 @@ function portal_desktop_handoff_create(PDO $pdo,string $pair):string
         ->execute([$id,$pair,$hash,gmdate('Y-m-d H:i:s',time()+300)]);
     return $id;
 }
+function portal_desktop_handoff_remaining(PDO $pdo,string $handoff):int
+{
+    $q=$pdo->prepare("SELECT TIMESTAMPDIFF(SECOND,UTC_TIMESTAMP(),expires_at) FROM portal_desktop_handoffs
+        WHERE handoff_id=? AND browser_session_hash=? AND state IN ('pending','approved')");
+    $q->execute([$handoff,hash('sha256',session_id())]);
+    return max(0,(int)$q->fetchColumn());
+}
 function portal_desktop_handoff_approve(PDO $pdo,array $context,string $id,bool $webOnly=false,bool $remember=false):void
 {
     if(!portal_desktop_id($id))throw new PortalDesktopException('invalid_request',400);

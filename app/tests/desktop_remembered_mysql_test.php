@@ -280,9 +280,44 @@ $pdo->prepare("UPDATE customer_portal_bindings SET status='disabled' WHERE id=?"
 remembered_check(remembered_try($saved)==='no'&&remembered_ended($saved,'access_ended'),'T11 binding ended');
 $pdo->prepare("UPDATE customer_portal_bindings SET status='active' WHERE id=?")->execute([$identity['binding_id']]);
 $refuse=static fn(int $status,string $reason)=>static fn()=>['status'=>$status,'body'=>json_encode(['ok'=>false,'reason'=>$reason])];
+$lifetime=static function(string $id)use($pdo):int{
+    $q=$pdo->prepare('SELECT TIMESTAMPDIFF(SECOND,created_at,expires_at) FROM portal_desktop_handoffs WHERE handoff_id=?');
+    $q->execute([$id]);return (int)$q->fetchColumn();
+};
+$shorten=$pdo->prepare('UPDATE portal_desktop_handoffs SET created_at=UTC_TIMESTAMP()-INTERVAL 24 MINUTE,
+    expires_at=UTC_TIMESTAMP()+INTERVAL 10 SECOND WHERE handoff_id=?');
+$ended=$saved;
 $saved=remembered_new();[$id,$proof]=remembered_pair();
+$early=new class("mysql:host=$host;port=$port;dbname=$schema;charset=utf8mb4",$user,$pass,
+    [PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]) extends PDO {
+    public function beginTransaction():bool{throw new PDOException('fixture');}
+};
+$shorten->execute([$id]);
+remembered_check(portal_desktop_remembered_resume($early,$id,$proof,$saved['token'],null,null,$kept,$wait)==='later'
+    &&$wait===15&&$kept===null&&$lifetime($id)===1450&&portal_local_identity()===null,'pending handoff retries without extension before record lookup');
+$early=null;
+$shorten->execute([$id]);
+foreach([[bin2hex(random_bytes(32)),$saved['token']],[$proof,$ended['token']],[$proof,bin2hex(random_bytes(32))]] as [$given,$cookie]){
+    remembered_check(portal_desktop_remembered_resume($pdo,$id,$given,$cookie,null,null,$kept,$wait)==='no'
+        &&$wait===null&&$lifetime($id)===1450,'only a matching proof and active record extend checking');
+}
+$pdo->prepare('UPDATE portal_desktop_handoffs SET expires_at=created_at+INTERVAL 1 SECOND WHERE handoff_id=?')->execute([$id]);
+remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'],null,null,$kept,$wait)==='no'
+    &&$wait===null&&$lifetime($id)===1,'expired handoff stays expired');
+[$id,$proof]=remembered_pair();$shorten->execute([$id]);
+$pdo->prepare('UPDATE portal_desktop_remembered SET expires_at=UTC_TIMESTAMP()-INTERVAL 1 SECOND WHERE id=?')->execute([$saved['id']]);
+remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'],null,null,$kept,$wait)==='no'
+    &&$wait===null&&$lifetime($id)===1450&&remembered_ended($saved,'expired'),'expired record leaves handoff unchanged');
+$saved=remembered_new();
+[$id,$proof]=remembered_pair();
+$pdo->prepare('UPDATE portal_desktop_handoffs SET created_at=UTC_TIMESTAMP()-INTERVAL 4 MINUTE,
+    expires_at=UTC_TIMESTAMP()+INTERVAL 1 MINUTE WHERE handoff_id=?')->execute([$id]);
+remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'],$offline,null,$kept,$wait)==='later'
+    &&$wait===15&&$lifetime($id)>=540&&$lifetime($id)<550,'temporary answer grants five minutes from now');
+[$id,$proof]=remembered_pair();$shorten->execute([$id]);
 for($i=0;$i<16;$i++){
-    remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'],null,$refuse(401,'service_authentication'))==='later'
+    remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'],null,$refuse(401,'service_authentication'),$kept,$wait)==='later'
+        &&$wait===15&&$lifetime($id)===1500
         &&(int)remembered_row($saved)['attempt_count']===0&&remembered_row($saved)['attempt_window_at']===null,'T21 temporary answers preserve allowance');
 }
 remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'])==='done'
@@ -320,7 +355,9 @@ remembered_check(remembered_ended($first,'replaced')&&remembered_row($second)['s
 for($i=0;$i<12;$i++)remembered_check(remembered_try($fourth)==='done','T16 within limit');
 remembered_check(remembered_try($fourth)==='no'&&remembered_row($fourth)['state']==='active'&&portal_local_identity()===null,'T16 thirteenth denied');
 [$id,$proof]=remembered_pair();
-remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$fourth['token'],null,null,$kept)==='no'&&$kept,'T16 limit retains sign-in');
+$shorten->execute([$id]);$before=remembered_row($fourth);
+remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$fourth['token'],null,null,$kept,$wait)==='no'&&$kept
+    &&$wait===60&&$lifetime($id)===1500&&remembered_row($fourth)===$before,'T16 limit retains sign-in and allowance');
 $pdo->prepare('UPDATE portal_desktop_remembered SET attempt_window_at=UTC_TIMESTAMP()-INTERVAL 1 HOUR WHERE id=?')->execute([$fourth['id']]);
 remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$fourth['token'])==='done'
     &&(int)remembered_row($fourth)['attempt_count']===1&&isset($_SESSION['desktop_remembered']),'T16 new hour');

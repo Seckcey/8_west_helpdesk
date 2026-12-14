@@ -31,10 +31,24 @@ try{
         [$status,$body,$headers]=$http('/portal/desktop.php?pair='.$pair,$cookie);
         remembered_check($status===200&&preg_match('/data-handoff="([a-f0-9]{32})" data-csrf="([a-f0-9]{64})"/',$body,$m)
             &&preg_match('/Set-Cookie: (safeharbor_portal=(?!deleted;)[^;]+)/i',$headers,$s),'T19 GET only starts handoff');
+        remembered_check(preg_match('/data-expires-in="([0-9]+)"/',$body,$remaining)
+            &&(int)$remaining[1]>0&&(int)$remaining[1]<=300,'initial handoff time');
         return [$pair,$m[1],$m[2],$s[1],$body];
     };
+    $pending=static function(string $body,array $expected):bool{
+        $reply=json_decode($body,true);$seconds=$reply['expires_in']??null;
+        return is_int($seconds)&&$seconds>0&&$seconds<=300&&$reply===$expected+['expires_in'=>$seconds];
+    };
     foreach([[false,true],[true,false],[true,true]] as [$withProof,$checked]){
-        [$pair,$handoff,$token,$session]=$start();
+        [$pair,$handoff,$token,$session,$page]=$start();
+        remembered_check(!str_contains($page,'data-resume')&&!str_contains($page,'data-wait')&&!str_contains($page,'desktop-handoff-escape')
+            &&str_contains($page,'Waiting for sign-in.')&&str_contains($page,'Continue in your browser'),'ordinary browser sign-in');
+        [$status,$body]=$http('/portal/desktop.php',$session,json_encode(['handoff'=>$handoff]),['X-Portal-CSRF: '.$token]);
+        remembered_check($status===200&&$pending($body,['ok'=>true,'ready'=>false]),'pending browser handoff time');
+        $pdo->prepare('UPDATE portal_desktop_handoffs SET expires_at=UTC_TIMESTAMP()+INTERVAL 2 MINUTE WHERE handoff_id=?')->execute([$handoff]);
+        [$status,$page]=$http('/portal/desktop.php?pair='.$pair,$session);
+        remembered_check($status===200&&preg_match('/data-expires-in="([0-9]+)"/',$page,$remaining)
+            &&(int)$remaining[1]>0&&(int)$remaining[1]<=120,'reopened handoff uses its remaining time');
         $route='/portal/desktop_authorize.php?handoff='.$handoff;
         [$status,$body]=$http($route,PORTAL_SESSION_NAME.'='.$browser);
         remembered_check($status===200&&str_contains($body,'name="remember"')&&!str_contains($body,cfg('fixture_seat')),'T20 eligible checkbox without seat');
@@ -42,7 +56,7 @@ try{
         remembered_check($status===200,'T1 browser approval');
         $input=['handoff'=>$handoff];if($withProof)$input['companion_proof']=remembered_proof($pair);
         [$status,$body,$headers]=$http('/portal/desktop.php',$session,json_encode($input),['X-Portal-CSRF: '.$token]);
-        remembered_check($status===200&&json_decode($body,true)['ready']===true,'T1/T2 approved handoff');
+        remembered_check($status===200&&json_decode($body,true)===['ok'=>true,'ready'=>true,'expires_in'=>0],'T1/T2 approved handoff');
         if(!$withProof||!$checked)remembered_check(!str_contains($headers,'safeharbor_westy_pc='),'T2 no persistent cookie without proof and consent');
     }
     remembered_check(preg_match('/Set-Cookie: (safeharbor_westy_pc=([a-f0-9]{64}));([^\r\n]+)/i',$headers,$m)===1,'T1 cookie set');
@@ -62,15 +76,20 @@ try{
     file_put_contents($file,$contents);
     [$pair,$handoff,$token,$session,$page]=$start($cookie.'; '.PORTAL_SESSION_NAME.'='.$initial[1]);
     remembered_check(str_contains($page,'data-resume="1"')&&!str_contains($page,$cookie)&&!str_contains($page,'portal-chat-root'),'T19 GET never signs in');
+    remembered_check(str_contains($page,'<div id="desktop-handoff-signin" data-wait>')
+        &&str_contains($page,'role="status">Signing you in…')&&substr_count($page,'role="status"')===2
+        &&substr_count($page,'href="/portal/desktop_authorize.php?handoff='.$handoff.'"')===2
+        &&str_contains($page,'Sign in with your browser instead'),'checking with the same browser approval');
     $input=json_encode(['handoff'=>$handoff,'companion_proof'=>remembered_proof($pair),'resume'=>true]);
     $cookies=$session.'; '.$cookie;
-    remembered_check($http('/portal/desktop.php',$cookies,$input)[0]===403,'T19 CSRF required');
+    [$status,$body]=$http('/portal/desktop.php',$cookies,$input);
+    remembered_check($status===403&&json_decode($body,true)['expires_in']===0,'T19 CSRF required');
     [$status,$body]=$http('/portal/desktop.php',$cookies,$input,['X-Portal-CSRF: '.$token,'Sec-Fetch-Site: cross-site']);
-    remembered_check($status===200&&json_decode($body,true)===['ok'=>true,'ready'=>false,'resume'=>'no']
+    remembered_check($status===200&&$pending($body,['ok'=>true,'ready'=>false,'resume'=>'no'])
         &&(int)$pdo->query('SELECT attempt_count FROM portal_desktop_remembered')->fetchColumn()===0,'T19 cross-site denied before attempts');
     $pdo->exec('UPDATE portal_desktop_remembered SET attempt_count=12,attempt_window_at=UTC_TIMESTAMP()');
     [$status,$body,$headers]=$http('/portal/desktop.php',$cookies,$input,['X-Portal-CSRF: '.$token,'Sec-Fetch-Site: same-origin']);
-    remembered_check($status===200&&json_decode($body,true)===['ok'=>true,'ready'=>false,'resume'=>'no','kept'=>true]
+    remembered_check($status===200&&$pending($body,['ok'=>true,'ready'=>false,'resume'=>'no','kept'=>true,'wait'=>60])
         &&!str_contains($headers,'safeharbor_westy_pc='),'T16 hourly limit keeps saved sign-in');
     $pdo->exec('UPDATE portal_desktop_remembered SET attempt_window_at=UTC_TIMESTAMP()-INTERVAL 1 HOUR');
     [$status,$body,$headers]=$http('/portal/desktop.php',$cookies,$input,['X-Portal-CSRF: '.$token,'Sec-Fetch-Site: same-origin']);
@@ -151,7 +170,7 @@ try{
     $input=json_encode(['handoff'=>$handoff,'companion_proof'=>remembered_proof($pair),'resume'=>true]);
     [$status,$body]=$http('/portal/desktop.php',$session.'; '.$m[1],$input,['X-Portal-CSRF: '.$token]);
     $q=$pdo->prepare('SELECT state FROM portal_desktop_remembered WHERE id=?');$q->execute([$record]);
-    remembered_check($status===200&&json_decode($body,true)===['ok'=>true,'ready'=>false,'resume'=>'no','kept'=>false]
+    remembered_check($status===200&&$pending($body,['ok'=>true,'ready'=>false,'resume'=>'no','kept'=>false])
         &&$q->fetchColumn()==='ended','T4 explicit end notice');
     echo "PASS remembered desktop HTTP\n";
 }finally{proc_terminate($process);proc_close($process);}
