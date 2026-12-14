@@ -259,8 +259,8 @@ function portal_desktop_handoff_envelope(array $original,int $now,bool $webOnly=
         $identity=$original;$identity['expires_at']=min($original['expires_at'],$now+1800);
         return ['version'=>1,'identity'=>$identity,'authority'=>$original,'web_authority'=>$original];
     }
-    // The Companion keeps its own sign-in for 30 days from this approval. That deadline is fixed and
-    // never moves. It renews silently in 30-minute leases, and every renewal rechecks revocation.
+    // This approval gives the Companion 30 days. A later restore can extend a saved sign-in for a
+    // new pairing. The current pairing keeps its deadline and rechecks revocation on each 30-minute lease.
     // Only the Companion window that holds this pairing's proof receives it (portal_desktop_handoff_take);
     // a browser that merely knows the pairing id keeps the web sign-in's own deadline, web_authority.
     $authority=$original;$authority['expires_at']=$now+PORTAL_DESKTOP_AUTHORITY_SECONDS;
@@ -440,7 +440,7 @@ function portal_desktop_handoff_take(PDO $pdo,string $id,?callable $revocationCh
         $pdo->commit();
         $_SESSION['desktop_handoff_completed']=$completed;
         if($saved!==null){
-            $_SESSION['desktop_remembered']=['id'=>$saved['id'],'expires_at'=>$saved['expires_at']];
+            $_SESSION['desktop_remembered']=['id'=>$saved['id'],'expires_at'=>$saved['expires_at'],'limit'=>$saved['limit']];
             portal_desktop_remembered_cookie($saved['token'],$saved['expires_at']);
         }elseif($companion&&$cookie!==null){
             portal_desktop_remembered_cookie(null,0);

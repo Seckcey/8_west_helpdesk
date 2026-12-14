@@ -27,8 +27,8 @@ const PORTAL_SESSION_KEY = '_safeharbor_portal_identity';
 const PORTAL_CSRF_KEY = '_safeharbor_portal_csrf';
 const PORTAL_ACTION_NONCES_KEY = '_safeharbor_portal_action_nonces';
 const PORTAL_SESSION_MAX_SECONDS = 28800;
-// A Westy Companion window keeps its own sign-in for at most 30 days from the approval, a fixed
-// deadline. The browser sign-in it was approved from still ends after PORTAL_SESSION_MAX_SECONDS.
+// A Westy Companion pairing lasts at most 30 days from approval or a renewed restore.
+// The browser sign-in it was approved from still ends after PORTAL_SESSION_MAX_SECONDS.
 const PORTAL_DESKTOP_AUTHORITY_SECONDS = 2592000;
 const PORTAL_ACTION_NONCE_MAX_AGE_SECONDS = 3600;
 const PORTAL_ACTION_NONCE_MAX_PER_PURPOSE = 8;

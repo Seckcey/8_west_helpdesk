@@ -28,6 +28,16 @@ function remembered_row(array $saved):array{
     $q=$pdo->prepare('SELECT * FROM portal_desktop_remembered WHERE id=?');
     $q->execute([$saved['id']]);return $q->fetch()?:[];
 }
+function remembered_dated(int $created,int $deadline):array{
+    global $pdo;
+    $saved=remembered_new();
+    $authority=json_decode(remembered_row($saved)['authority_json'],true,16,JSON_THROW_ON_ERROR);
+    $authority['issued_at']=$deadline-2592000;
+    $authority['expires_at']=$saved['expires_at']=$deadline;
+    $pdo->prepare('UPDATE portal_desktop_remembered SET created_at=?,expires_at=?,authority_json=? WHERE id=?')
+        ->execute([gmdate('Y-m-d H:i:s',$created),gmdate('Y-m-d H:i:s',$deadline),json_encode($authority,JSON_THROW_ON_ERROR),$saved['id']]);
+    return $saved;
+}
 function remembered_ended(array $saved,string $reason):bool{
     $row=remembered_row($saved);
     return $row['state']==='ended'&&$row['end_reason']===$reason&&$row['token_hash']===null
@@ -71,6 +81,7 @@ remembered_check((int)$pdo->query('SELECT COUNT(*) FROM portal_desktop_remembere
 $before=time();remembered_approve();
 $marker=$_SESSION['desktop_remembered'];$row=remembered_row($marker);
 remembered_check($marker['expires_at']>=$before+2592000&&$marker['expires_at']<=time()+2592000
+    &&$marker['limit']===strtotime($row['created_at'].' UTC')+180*86400
     &&$row['expires_at']===gmdate('Y-m-d H:i:s',$marker['expires_at'])&&$row['seat_hash']===hash('sha256',$seat)
     &&(int)$pdo->query('SELECT COUNT(*) FROM portal_desktop_remembered')->fetchColumn()===1,'T1 approved deadline and hashed seat');
 
@@ -112,6 +123,88 @@ $pdo->prepare('UPDATE portal_desktop_handoffs SET expires_at=UTC_TIMESTAMP()+INT
 remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'],null,null,$kept)==='no'
     &&$kept===false&&remembered_ended($saved,'expired'),'T4 one second past deadline');
 $pdo->exec('SET timestamp=0');
+
+$now=time();
+$saved=remembered_dated($now-5*86400,$now+25*86400);
+$original=remembered_row($saved);
+foreach([false,0,'false',null,1] as $setting){
+    $config['portal']['desktop_remember_renew_enabled']=$setting;
+    remembered_check(remembered_try($saved)==='done'&&$_SESSION['desktop_remembered']['expires_at']===$saved['expires_at']
+        &&$_SESSION['desktop_remembered']['limit']===$now+175*86400
+        &&remembered_row($saved)['expires_at']===$original['expires_at']
+        &&remembered_row($saved)['authority_json']===$original['authority_json'],'fixed deadline restore');
+}
+$older=session_id();session_write_close();session_id('');
+unset($config['portal']['desktop_remember_renew_enabled']);
+$before=time();
+remembered_check(remembered_try($saved)==='done','restore with renewal');
+$row=remembered_row($saved);
+$authority=portal_desktop_renewal_proof(portal_local_identity())['identity'];
+$deadline=$authority['expires_at'];
+remembered_check($authority['issued_at']>=$before&&$authority['issued_at']<=time()&&$deadline===$authority['issued_at']+2592000
+    &&$row['created_at']===$original['created_at']&&$row['expires_at']===gmdate('Y-m-d H:i:s',$deadline)
+    &&$_SESSION['desktop_remembered']===['id'=>$saved['id'],'expires_at'=>$deadline,'limit'=>$now+175*86400]
+    &&portal_local_identity()['expires_at']<=time()+1800,'restore deadline and lease');
+remembered_check(portal_desktop_remembered_authority($row)===$authority,'stored authority round trip');
+$reply=static function(string $body)use($authority):array{
+    $request=json_decode($body,true,16,JSON_THROW_ON_ERROR);
+    $input=$request['input'];
+    remembered_check($request['action']==='renew'&&$input['issued_at']===$authority['issued_at']
+        &&$input['authority_expires_at']===$authority['expires_at']
+        &&$input['authority_expires_at']-$input['issued_at']<=2592000,'lease request span');
+    return ['status'=>200,'body'=>json_encode(['contract'=>PORTAL_DESKTOP_CONTEXT,'ok'=>true,'result'=>[
+        'version'=>1,'session_id'=>$input['session_id'],'expires_at'=>time()+1800,
+        'authority_expires_at'=>$input['authority_expires_at'],'server_unix'=>time()]])];
+};
+remembered_check(portal_desktop_renew($pdo,portal_authenticated_context($pdo),$reply)['renewed'],'lease after restore');
+portal_destroy_session();session_id($older);portal_session_start();
+remembered_check(session_id()===$older&&$_SESSION['desktop_remembered']['expires_at']===$saved['expires_at']
+    &&portal_authenticated_context($pdo)!==null,'earlier session remains live');
+remembered_check(remembered_try($saved)==='done','second restore');
+$next=remembered_row($saved);
+$usage=array_flip(['use_count','attempt_count','last_used_at','last_pairing_id']);
+remembered_check(array_diff_key($next,$usage)===array_diff_key($row,$usage)
+    &&(int)$next['use_count']===(int)$row['use_count']+1&&(int)$next['attempt_count']===(int)$row['attempt_count']+1
+    &&$next['last_pairing_id']===$_SESSION['desktop_companion_session'],'same-day authority and usage');
+remembered_check(portal_desktop_remembered_renewed($row,$authority,$authority['issued_at']+86399)===null
+    &&portal_desktop_remembered_renewed($row,$authority,$authority['issued_at']+86400)['expires_at']===$deadline+86400
+    &&portal_desktop_remembered_renewed(['created_at'=>gmdate('Y-m-d H:i:s',$now+3*86400)],$authority,$now+2*86400)===null,
+    'daily step and creation time');
+
+$saved=remembered_dated($now-160*86400,$now+15*86400);
+$original=remembered_row($saved);$checks=0;$written=false;
+$finalCheck=static function()use(&$checks,&$written,$saved,$original):bool{
+    if(++$checks===2){
+        $written=remembered_row($saved)['expires_at']!==$original['expires_at'];
+        throw new RuntimeException('fixture');
+    }
+    return false;
+};
+remembered_check(remembered_try($saved,$finalCheck)==='reconnect'&&$written&&remembered_row($saved)===$original
+    &&portal_local_identity()===null,'restore transaction rollback');
+$limit=$now+20*86400;
+remembered_check(remembered_try($saved)==='done'&&$_SESSION['desktop_remembered']['expires_at']===$limit
+    &&$_SESSION['desktop_remembered']['limit']===$limit
+    &&portal_desktop_remembered_authority(remembered_row($saved))['expires_at']===$limit,'180 day limit');
+$pdo->exec('SET timestamp='.$limit);
+[$id,$proof]=remembered_pair();
+$pdo->prepare('UPDATE portal_desktop_handoffs SET expires_at=UTC_TIMESTAMP()+INTERVAL 5 MINUTE WHERE handoff_id=?')->execute([$id]);
+remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'],null,null,$kept)==='no'
+    &&$kept===false&&remembered_ended($saved,'expired')&&remembered_row($saved)['expires_at']===gmdate('Y-m-d H:i:s',$limit),
+    'expiry at the limit');
+$pdo->exec('SET timestamp=0');
+$saved=remembered_dated($now-31*86400,$now-86400);
+remembered_check(remembered_try($saved)==='no'&&remembered_ended($saved,'expired')
+    &&remembered_row($saved)['expires_at']===gmdate('Y-m-d H:i:s',$saved['expires_at']),'elapsed deadline');
+$saved=remembered_dated($now-5*86400,$now+25*86400);
+[$id,$proof]=remembered_pair();
+$signOut=$connect();$signOut->exec('USE '.$schema);
+$signOut->beginTransaction();
+portal_desktop_remembered_forget($signOut,$saved['token']);
+$signOut->commit();
+remembered_check(portal_desktop_remembered_resume($pdo,$id,$proof,$saved['token'],null,null,$kept)==='no'
+    &&$kept===false&&remembered_ended($saved,'signed_out'),'sign-out holds the row first');
+
 $saved=remembered_new();$config['fixture_seat']=bin2hex(random_bytes(32));
 remembered_check(remembered_try($saved)==='no'&&remembered_ended($saved,'seat_mismatch'),'T5 wrong seat ends record');
 $config['fixture_seat']=$seat;

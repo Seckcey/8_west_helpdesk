@@ -169,6 +169,8 @@ return [
         // sessions using a saved sign-in on their next request, including newly approved ones.
         // Defaults to true. Requires migration 043 and a seat from the desktop service.
         'desktop_remember_enabled' => true,
+        // False keeps the current saved deadlines without signing anyone out.
+        'desktop_remember_renew_enabled' => true,
         // Private persistent state outside the deploy tree, shared by workers.
         // oidc_v1 reuses a fresh feed for 60s, permits at most 5m stale during
         // an outage, then fails closed with no ticket data.

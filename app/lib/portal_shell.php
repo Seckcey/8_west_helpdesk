@@ -73,6 +73,10 @@ function portal_desktop_remembered_line(): ?string
     $expires = $_SESSION['desktop_remembered']['expires_at'] ?? null;
     if (!is_int($expires) || !isset($_SESSION['desktop_companion_session'])) return null;
     require_once __DIR__.'/portal_desktop_remembered.php';
+    $limit = $_SESSION['desktop_remembered']['limit'] ?? null;
+    if (portal_desktop_remembered_renews() && ($limit === null || portal_desktop_remembered_can_move($expires, $limit))) {
+        return 'Westy stays signed in on this computer.';
+    }
     $days = portal_desktop_remembered_days($expires);
     return 'This computer stays signed in for '.$days.' more '.($days === 1 ? 'day' : 'days').'.';
 }

@@ -21,13 +21,19 @@ credentials, and browser cookies are never copied into the native executor.
 
 ### Staying signed in on Windows
 
-For a direct customer account, **Keep Westy signed in on this computer for 30 days**
+For a direct customer account, **Keep Westy signed in on this computer**
 starts checked when the desktop service confirms a Windows seat. Uncheck this
 if you share this Windows login. Anyone who can use that account on that computer can
 use the saved sign-in. Staff using customer access, Macs and older services
 without a seat keep the ordinary handoff.
 
-The deadline starts at browser approval. Only the Companion that proves the
+Browser approval starts a 30-day sign-in. When Westy starts or reconnects and
+successfully restores the saved sign-in, the new deadline is 30 days from
+that restore, up to 180 days from the original approval. The deadline moves
+only when that adds at least one day. At the deadline, sign in again.
+A window that stays open continuously keeps its own deadline.
+
+Only the Companion that proves the
 pairing receives the persistent, host-only, HttpOnly, SameSite=Strict cookie
 scoped to `/portal/` for desktop sign-in and sign-out. Its Secure setting follows the portal session.
 The saved sign-in record stores hashes of the random token and seat. The handoff
@@ -40,8 +46,8 @@ nor the token is exposed to page scripts.
 Each restore requires the cookie, a fresh pending handoff in the same session,
 its fragment proof and CSRF token, current identity and binding checks, and
 matching seats at both preview and bind. The session and CSRF token change on
-success. The lease lasts at most 30 minutes and never extends the original
-deadline. A temporary failure keeps browser approval available. Westy retries
+success. The lease lasts at most 30 minutes and never extends the current
+pairing's deadline. A temporary failure keeps browser approval available. Westy retries
 temporary failures every 15 seconds for up to four minutes. An unrecognized
 service refusal, including a service authentication error, preserves the record.
 
@@ -125,6 +131,11 @@ and restoring sign-ins. This also signs out every session using a saved sign-in
 on its next request, including sessions just approved with the box checked.
 The switch leaves saved records intact. Turning it back on before they expire
 makes them usable again if the cookie, seat and access checks still pass.
+
+Renewal defaults on. Set `portal.desktop_remember_renew_enabled` to `false`
+to keep each saved deadline in place without signing anyone out. Restores
+still work until that deadline. The checkbox then reads **Keep Westy signed
+in on this computer for 30 days**.
 
 To end one person's saved sign-in, ask them to choose **Sign out of this computer**
 in the Westy window, or remove their portal access. Westy ends the record the
