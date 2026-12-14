@@ -160,10 +160,22 @@ function portal_render_error(int $status, string $title, string $message): void
     portal_page_end();
 }
 
-function portal_render_desktop_remember_checkbox(): void
+function portal_render_desktop_remember_checkbox(?string $staffClient = null): void
 {
     require_once __DIR__.'/portal_desktop_remembered.php';
     $renew = portal_desktop_remembered_renews();
+    if ($staffClient !== null) {
+        [$idle, $max] = portal_desktop_remembered_limits(true);
+        $days = static fn(int $seconds): string => intdiv($seconds, 86400) . ($seconds === 86400 ? ' day' : ' days');
+        $duration = $renew ? $days($idle) . ' after each use, ' . $days($max) . ' at most' : $days(min($idle, $max));
+        ?>
+    <div class="card portal-remember-option">
+      <label><input type="checkbox" name="remember" value="1" aria-describedby="remember-warning"> Keep Westy signed in on this computer</label>
+      <p id="remember-warning">Only check this on your own computer, never on a client's. Westy will open here as you for <?= portal_h($staffClient) ?> without asking you to sign in. It stays signed in for <?= portal_h($duration) ?>, and ends when your access to <?= portal_h($staffClient) ?> changes. Anyone who can use this Windows account on this computer can then use Westy as you.</p>
+    </div>
+        <?php
+        return;
+    }
     ?>
     <div class="card portal-remember-option">
       <label><input type="checkbox" name="remember" value="1" checked aria-describedby="remember-warning"> Keep Westy signed in on this computer<?= $renew ? '' : ' for 30 days' ?></label>

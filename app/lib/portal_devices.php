@@ -42,6 +42,7 @@ function portal_devices_scope(PDO $pdo, array $context, ?callable $accessTranspo
         || !is_string($i['subject'] ?? null) || preg_match('/^t[1-9][0-9]*u[1-9][0-9]*$/D', $i['subject']) !== 1
         || !is_string($i['session_version'] ?? null) || strlen($i['session_version']) > 41
         || !is_string($i['identity_tenant_slug'] ?? null)) throw new PortalDevicesException('sign_in', 401);
+    // Saved staff sessions already passed the strict explicit access check before this binding recheck can fall back to the list.
     $binding = portal_identity_binding($pdo,$i,$accessTransport);
     if ($binding === null) throw new PortalDevicesException('sign_in', 401);
     $q = $pdo->prepare("SELECT b.customer_id,t.slug FROM suite_customer_sync_bindings b

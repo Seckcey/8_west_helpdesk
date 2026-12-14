@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 require_once __DIR__.'/portal_access.php';
+require_once __DIR__.'/portal_desktop_remembered.php';
 require_once __DIR__.'/portal_companion_page.php';
 require_once __DIR__.'/portal_guide.php';
 require_once __DIR__.'/settings_context.php';
@@ -68,13 +69,12 @@ function portal_icon(string $name): string
     return '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">' . ($paths[$name] ?? $paths['requests']) . '</svg>';
 }
 
-function portal_desktop_remembered_line(): ?string
+function portal_desktop_remembered_line(bool $staff = false): ?string
 {
     $expires = $_SESSION['desktop_remembered']['expires_at'] ?? null;
     if (!is_int($expires) || !isset($_SESSION['desktop_companion_session'])) return null;
-    require_once __DIR__.'/portal_desktop_remembered.php';
     $limit = $_SESSION['desktop_remembered']['limit'] ?? null;
-    if (portal_desktop_remembered_renews() && ($limit === null || portal_desktop_remembered_can_move($expires, $limit))) {
+    if (portal_desktop_remembered_renews() && ($limit === null || portal_desktop_remembered_can_move($expires, $limit, $staff))) {
         return 'Westy stays signed in on this computer.';
     }
     $days = portal_desktop_remembered_days($expires);
@@ -83,8 +83,8 @@ function portal_desktop_remembered_line(): ?string
 
 function portal_shell_start(array $context): void
 {
-    $remembered = portal_desktop_remembered_line();
     $identity = $context['identity'];
+    $remembered = portal_desktop_remembered_line(isset($identity['customer_access']));
     // The controller has freshly checked the selected binding and any CSA membership.
     // ID rediscovers/rechecks its own target; this fixed link carries no authority.
     $clientAdmin = portal_client_admin($identity);
@@ -118,7 +118,8 @@ function portal_shell_start(array $context): void
   <div class="portal-account-identity"><strong><?= portal_h($identity['display_name']) ?></strong><?php if ($remembered !== null): ?><span><?= portal_h($remembered) ?></span><?php endif; ?><span><?= portal_h(portal_role_label(portal_customer_role($identity))) ?></span><span>Selected client: <?= portal_h($client) ?></span></div>
   <?php if(isset($identity['customer_access']) && !isset($_SESSION['desktop_companion_session'])): ?><a class="portal-account-action" href="/portal/clients.php" aria-label="Switch client"><strong>Switch client</strong><span>Choose who to use Westy for</span></a><?php endif; ?>
   <a class="portal-account-action" href="https://id.8westit.com/settings.php" aria-label="My settings"><strong>My settings</strong><span>Your preferences · 8 West ID</span></a>
-  <?php if (!array_key_exists('customer_access', $identity)): ?>
+  <?php if (!array_key_exists('customer_access', $identity)
+      || (portal_desktop_remembered_staff_enabled() && portal_access_shape($identity['customer_access'], $identity))): ?>
   <a class="portal-account-action" href="<?= portal_h(PORTAL_WESTY_COMPUTERS_PATH) ?>"<?= $path === PORTAL_WESTY_COMPUTERS_PATH ? ' aria-current="page"' : '' ?>><strong>Where Westy is signed in</strong></a>
   <?php endif; ?>
   <?php if ($clientAdmin): ?>
@@ -133,7 +134,6 @@ function portal_shell_start(array $context): void
     <?php if (isset($_SESSION['desktop_companion_session'])): ?>
       <input type="hidden" name="window" value="companion">
       <?php
-      require_once __DIR__.'/portal_desktop_remembered.php';
       $cookie = $_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE] ?? null;
       if (portal_desktop_remembered_hex($cookie)): ?>
         <input type="hidden" name="saved_logout" value="<?= portal_h(portal_desktop_remembered_logout_proof($logoutCsrf, $cookie)) ?>">
@@ -163,7 +163,7 @@ function portal_westy_widget(array $context): void
      data-help-labels="<?= portal_h(json_encode((object)portal_guide_source_labels($context), JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE)) ?>" data-help-id-origin="<?= portal_h(portal_issuer_origin()) ?>">
 <?php if (empty($context['workspace']) && ($context['chat_button_placement'] ?? '') !== 'inline') portal_westy_button(); ?>
 <section id="portal-chat-panel" class="portal-westy" aria-label="Private conversation with Westy" hidden>
-<?php if (!empty($context['workspace']) && ($_SESSION['desktop_remembered_notice'] ?? false) === true && ($line = portal_desktop_remembered_line()) !== null):
+<?php if (!empty($context['workspace']) && ($_SESSION['desktop_remembered_notice'] ?? false) === true && ($line = portal_desktop_remembered_line(isset($context['identity']['customer_access']))) !== null):
     unset($_SESSION['desktop_remembered_notice']); ?>
 <div id="desktop-remembered-notice" class="card">
   <span id="desktop-remembered-status" role="status" data-message="Signed in as <?= portal_h($context['identity']['display_name']) ?>. <?= portal_h($line) ?>"></span>

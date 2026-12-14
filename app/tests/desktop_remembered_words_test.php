@@ -15,6 +15,28 @@ $_SERVER['REQUEST_URI']='/portal/desktop.php';
 $_SESSION=['desktop_companion_session'=>bin2hex(random_bytes(16))];
 $context=['identity'=>['role'=>'client_owner','display_name'=>'<test>'],'binding'=>[]];
 words_check(portal_desktop_remembered_renews(),'renewal defaults on');
+words_check(portal_desktop_remembered_staff_enabled(),'provider staff default on');
+foreach(['portal.desktop_remember_enabled','portal.desktop_remember_staff_enabled'] as $key){
+    foreach([true,false,0,1,'true',null] as $value){
+        $settings=[$key=>$value];
+        words_check(portal_desktop_remembered_staff_enabled()===($value===true),'only true enables provider staff');
+    }
+}
+$settings=[];
+words_check(portal_desktop_remembered_limits(true)===[30*86400,180*86400],'staff limits');
+foreach([null,false,true,'4','invalid',2.5,[]] as $invalid){
+    $settings=['portal.desktop_remember_staff_idle_days'=>$invalid,'portal.desktop_remember_staff_max_days'=>$invalid];
+    words_check(portal_desktop_remembered_limits(true)===[30*86400,180*86400],'non-integer staff limits use defaults');
+}
+$settings=['portal.desktop_remember_staff_idle_days'=>0,'portal.desktop_remember_staff_max_days'=>181];
+words_check(portal_desktop_remembered_limits(true)===[86400,180*86400],'staff limits bounded');
+$settings=['portal.desktop_remember_staff_idle_days'=>5,'portal.desktop_remember_staff_max_days'=>20];
+ob_start();portal_render_desktop_remember_checkbox('<client>');$box=ob_get_clean();
+words_check(!str_contains($box,'checked')&&str_contains($box,'name="remember" value="1" aria-describedby="remember-warning"')
+    &&str_contains($box,'Keep Westy signed in on this computer</label>')
+    &&str_contains($box,"Only check this on your own computer, never on a client's. Westy will open here as you for &lt;client&gt; without asking you to sign in. "
+        ."It stays signed in for 5 days after each use, 20 days at most, and ends when your access to &lt;client&gt; changes. "
+        ."Anyone who can use this Windows account on this computer can then use Westy as you."),'staff_box_unchecked_by_default');
 foreach([true,false,0,'false',null,1] as $setting){
     $settings=['portal.desktop_remember_renew_enabled'=>$setting];
     $renew=$setting===true;

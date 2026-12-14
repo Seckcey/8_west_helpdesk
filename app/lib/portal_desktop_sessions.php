@@ -239,20 +239,32 @@ function portal_desktop_handoff_remaining(PDO $pdo,string $handoff):int
     $q->execute([$handoff,hash('sha256',session_id())]);
     return max(0,(int)$q->fetchColumn());
 }
-function portal_desktop_handoff_approve(PDO $pdo,array $context,string $id,bool $webOnly=false,bool $remember=false):void
+/** Only the selected client's explicit access can match a provider staff preview. */
+function portal_desktop_preview_access(array $identity):array
+{
+    $access=$identity['customer_access']['access'];
+    return ['reference'=>$access['reference'],'generation'=>$access['generation'],'client_id'=>$identity['client_id']];
+}
+
+function portal_desktop_handoff_approve(PDO $pdo,array $context,string $id,bool $webOnly=false,bool $remember=false,bool $explicit=false):void
 {
     if(!portal_desktop_id($id))throw new PortalDesktopException('invalid_request',400);
     $q=$pdo->prepare("SELECT * FROM portal_desktop_handoffs WHERE handoff_id=? AND state='pending' AND expires_at>UTC_TIMESTAMP()");$q->execute([$id]);$row=$q->fetch(PDO::FETCH_ASSOC);
     if(!$row)throw new PortalDesktopException('pairing_used');
     $state=portal_desktop_bind($pdo,$context,$row['pairing_id']);
-    $envelope=portal_desktop_handoff_envelope($context['identity'],time(),$webOnly);
+    $identity=$context['identity'];
+    $staff=array_key_exists('customer_access',$identity);
+    $now=time();
+    $envelope=portal_desktop_handoff_envelope($identity,$now,$webOnly);
     $seat=$state['seat']??null;
     $preview=$_SESSION['desktop_remember_preview']??null;
     if(($preview['handoff']??null)===$id)unset($_SESSION['desktop_remember_preview']);
-    if($remember&&is_string($seat)&&portal_desktop_remembered_eligible($context['identity'],$webOnly,$seat)
-        &&($preview===null||(($preview['handoff']??null)===$id&&($preview['seat_hash']??null)===hash('sha256',$seat)))
+    if($remember&&is_string($seat)&&portal_desktop_remembered_eligible($identity,$webOnly,$seat,$explicit)
+        &&((!$staff&&$preview===null)||(($preview['handoff']??null)===$id&&($preview['seat_hash']??null)===hash('sha256',$seat)
+            &&(!$staff||($preview['access']??null)===portal_desktop_preview_access($identity))))
         &&portal_desktop_remembered_enabled($pdo)){
         $envelope['remember']=true;$envelope['seat']=$seat;
+        if($staff)$envelope['saved_expires_at']=$now+min(portal_desktop_remembered_limits(true));
         $envelope['device_name']=is_string($state['device_name']??null)?utf8_clean($state['device_name']):($preview['name']??'');
     }
     $pdo->prepare("UPDATE portal_desktop_handoffs SET state='approved',identity_json=? WHERE handoff_id=? AND state='pending' AND expires_at>UTC_TIMESTAMP()")
@@ -266,7 +278,7 @@ function portal_desktop_handoff_envelope(array $original,int $now,bool $webOnly=
         $identity=$original;$identity['expires_at']=min($original['expires_at'],$now+1800);
         return ['version'=>1,'identity'=>$identity,'authority'=>$original,'web_authority'=>$original];
     }
-    // This approval gives the Companion 30 days. A later restore can extend a saved sign-in for a
+    // This approval gives the Companion up to 30 days. A later restore can extend a saved sign-in for a
     // new pairing. The current pairing keeps its deadline and rechecks revocation on each 30-minute lease.
     // Only the Companion window that holds this pairing's proof receives it (portal_desktop_handoff_take);
     // a browser that merely knows the pairing id keeps the web sign-in's own deadline, web_authority.
@@ -417,7 +429,8 @@ function portal_desktop_handoff_take(PDO $pdo,string $id,?callable $revocationCh
         $cookie=$_COOKIE[PORTAL_DESKTOP_REMEMBERED_COOKIE]??null;
         $forget=$companion&&portal_desktop_remembered_hex($cookie);
         $remember=$companion&&($envelope['remember']??null)===true&&portal_desktop_remembered_hex($envelope['seat']??null)
-            &&!array_key_exists('customer_access',$identity);
+            &&(!array_key_exists('customer_access',$identity)||(portal_desktop_remembered_staff_enabled()
+                &&portal_access_explicit_state($identity,$accessTransport)==='current'));
         // Retire the presented record before applying the seat limit. Retry retirement alone
         // after a rollback, then keep ordinary consumption independent of optional storage.
         $attempts=$forget?2:($remember?1:0);
@@ -427,7 +440,10 @@ function portal_desktop_handoff_take(PDO $pdo,string $id,?callable $revocationCh
                     portal_desktop_remembered_forget($pdo,$cookie);
                 }
                 if($attempt===0&&$remember&&portal_desktop_remembered_enabled($pdo)){
-                    $saved=portal_desktop_remembered_create($pdo,$envelope['authority'],$envelope['seat'],$row['pairing_id'],$envelope['device_name']??'');
+                    $authority=$envelope['authority'];
+                    if(isset($identity['customer_access'],$envelope['saved_expires_at']))
+                        $authority['expires_at']=min($authority['expires_at'],$envelope['saved_expires_at']);
+                    $saved=portal_desktop_remembered_create($pdo,$authority,$envelope['seat'],$row['pairing_id'],$envelope['device_name']??'');
                 }
                 if(!$pdo->inTransaction())throw new PortalDesktopException('storage');
                 break;
@@ -447,6 +463,8 @@ function portal_desktop_handoff_take(PDO $pdo,string $id,?callable $revocationCh
         $pdo->commit();
         $_SESSION['desktop_handoff_completed']=$completed;
         if($saved!==null){
+            // A declined or failed save keeps the ordinary explicit access deadline.
+            if(isset($identity['customer_access']))$_SESSION['desktop_renewal']['identity']['expires_at']=$saved['expires_at'];
             $_SESSION['desktop_remembered']=['id'=>$saved['id'],'expires_at'=>$saved['expires_at'],'limit'=>$saved['limit']];
             portal_desktop_remembered_cookie($saved['token'],$saved['expires_at']);
         }elseif($companion&&$cookie!==null){

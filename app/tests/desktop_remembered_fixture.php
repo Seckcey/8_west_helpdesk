@@ -61,15 +61,27 @@ file_put_contents($devices,$copy.<<<'PHP'
 
 function portal_devices_transport(string $endpoint,string $body,array $headers):array
 {
-    if(json_decode($body,true)['action']!=='access_resolve')throw new RuntimeException('Unexpected access request');
+    $request=json_decode($body,true);
+    $item=cfg('fixture_access');
+    if($request['action']==='access_list'&&($_SERVER['SCRIPT_NAME']??'')==='/portal/clients.php')
+        return ['status'=>200,'body'=>json_encode(['contract'=>PORTAL_DEVICES_CONTEXT,
+        'ok'=>true,'result'=>['items'=>[$item]]])];
+    if($request['action']==='staff_pairing_scope'){
+        $item=cfg('fixture_pairing');
+        if(!$item)return ['status'=>403,'body'=>json_encode(['ok'=>false,'reason'=>'customer_access_unavailable'])];
+    }elseif($request['action']==='access_resolve'){
+        if(isset($GLOBALS['fixture_resolve']))return $GLOBALS['fixture_resolve']($request);
+        if($request['input']['customer_id']!==$item['customer_id'])$item=cfg('fixture_pairing');
+        if(!$item||$request['input']['customer_id']!==$item['customer_id'])throw new RuntimeException('Unexpected client');
+    }else throw new RuntimeException('Unexpected access request');
     return ['status'=>200,'body'=>json_encode(['contract'=>PORTAL_DEVICES_CONTEXT,'ok'=>true,
-        'result'=>['item'=>cfg('fixture_access'),'automatic'=>false]])];
+        'result'=>['item'=>$item,'automatic'=>cfg('fixture_automatic',false)]])];
 }
 PHP);
 require $runtime.'/tests/portal_westy_fixture.php';
 require_once $runtime.'/lib/portal_desktop_sessions.php';
 portal_westy_fixture_sql($pdo,__DIR__.'/../db/schema.sql');
-[$context]=portal_westy_fixture_seed($pdo);
+[$context,$otherContext]=portal_westy_fixture_seed($pdo);
 $identity=$context['identity'];
 $pdo->prepare("INSERT INTO suite_customer_sync_bindings(tenant_id,customer_id,client_id,source_version,display_name,status,last_event_id,last_occurred_at,last_request_sha256)
     VALUES(?,?,?,1,?,'active',?,UTC_TIMESTAMP(),?)")->execute([$identity['tenant_id'],sprintf('00000000-0000-4000-8000-%012d',$identity['client_id']),
@@ -94,3 +106,17 @@ function remembered_feed(array $authorized,array $revoked=[]):void{
          'revoked'=>$revoked,'authorizations'=>$authorized]);
 }
 remembered_feed([$identity['subject']=>$identity['session_version']]);
+
+function remembered_staff(array $client):array{
+    global $identity;
+    $person=$identity;
+    $person['role']='owner';
+    $person['identity_tenant_slug']='fixture';
+    $person['binding_id']=$client['identity']['binding_id'];
+    $person['client_id']=$client['identity']['client_id'];
+    $person['customer_access']=['provider_slug'=>$client['binding']['provider_tenant_slug'],
+        'customer_id'=>sprintf('00000000-0000-4000-8000-%012d',$person['client_id']),
+        'identity_tenant_slug'=>$client['identity']['identity_tenant_slug'],'role'=>'client_owner',
+        'access'=>['reference'=>bin2hex(random_bytes(16)),'generation'=>1,'identity_tenant_slug'=>'fixture','identity_role'=>'owner']];
+    return $person;
+}
